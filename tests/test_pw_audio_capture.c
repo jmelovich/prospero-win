@@ -65,6 +65,13 @@ static void test_channels(void)
     assert(pw_audio_capture_init(&c,&f,ring,4)==PW_OK);
     assert(pw_audio_capture_write(&c,in,2,48000)==2);
     assert(s16(ring,1,0,2)==8192 && s16(ring,1,1,2)==8192);
+
+    /* as many channels as the mixer takes */
+    PwAudioCapture wide;uint8_t wide_ring[2*18*4];
+    f=pcm(48000,18,16);
+    assert(pw_audio_capture_init(&wide,&f,wide_ring,4)==PW_OK);
+    assert(pw_audio_capture_write(&wide,in,2,48000)==2);
+    for(int channel=0;channel<18;channel++)assert(s16(wide_ring,1,channel,18)==8192);
 }
 
 static void test_encodings(void)

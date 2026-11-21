@@ -193,6 +193,23 @@ static void test_channel_folding(void)
     assert(mix(&s,2)==2);
     assert(near(mixed[2],0.25f) && mixed[3]==0);
 
+    /* each slot plays where its mask bit says: the last one (top back right)
+     * on the right only */
+    memset(bed,0,sizeof(bed));bed[11]=0.5f;
+    for(int channel=0;channel<12;channel++)gain12[channel]=1;
+    assert(pw_audio_mix_set_gain(&s,gain12,12)==PW_OK);
+    pw_audio_mix_stream_reset(&s);s.offset=0;s.held=2;
+    assert(mix(&s,2)==2);
+    assert(mixed[2]==0 && near(mixed[3],0.5f*side));
+
+    /* a mask naming fewer speakers than 18 channels takes the default layout:
+     * the last channel is top back right */
+    float all[2*18]={0};all[17]=0.5f;
+    f=pcm(48000,18,32);f.encoding=PW_AUDIO_MIX_FLOAT;f.channel_mask=0x20000;
+    assert(pw_audio_mix_stream_init(&s,&f,(const uint8_t *)all,2)==PW_OK);s.held=2;
+    assert(mix(&s,2)==2);
+    assert(mixed[2]==0 && near(mixed[3],0.5f*side));
+
     /* past eight channels with no usable mask: the first speaker positions in order */
     int16_t nine[2*9]={0,0,0,0,0,0,0,0,16384, 0,0,0,0,0,0,0,0,0};
     f=pcm(48000,9,16);
