@@ -17,8 +17,10 @@ enum {
 #define RIGHT_SIDE (BACK_RIGHT|FRONT_RIGHT_OF_CENTER|SIDE_RIGHT|TOP_FRONT_RIGHT|TOP_BACK_RIGHT)
 #define CENTER (FRONT_CENTER|BACK_CENTER|TOP_CENTER|TOP_FRONT_CENTER|TOP_BACK_CENTER)
 
-/* The layout a format without a usable mask has (Wine's OSS driver, get_channel_mask). */
-static const uint32_t usual_mask[PW_AUDIO_MIX_MAX_CHANNELS+1]={
+/* The layout a format without a usable mask has (Wine's OSS driver,
+ * get_channel_mask); past eight channels, the first speaker positions in
+ * order. */
+static const uint32_t usual_mask[9]={
     0,FRONT_CENTER,FRONT_LEFT|FRONT_RIGHT,FRONT_LEFT|FRONT_RIGHT|LOW_FREQUENCY,
     FRONT_LEFT|FRONT_RIGHT|BACK_LEFT|BACK_RIGHT,
     FRONT_LEFT|FRONT_RIGHT|BACK_LEFT|BACK_RIGHT|LOW_FREQUENCY,
@@ -26,6 +28,11 @@ static const uint32_t usual_mask[PW_AUDIO_MIX_MAX_CHANNELS+1]={
     FRONT_LEFT|FRONT_RIGHT|FRONT_CENTER|LOW_FREQUENCY|BACK_LEFT|BACK_RIGHT|BACK_CENTER,
     FRONT_LEFT|FRONT_RIGHT|FRONT_CENTER|LOW_FREQUENCY|BACK_LEFT|BACK_RIGHT|SIDE_LEFT|SIDE_RIGHT,
 };
+
+static uint32_t usual_layout(unsigned channels)
+{
+    return channels<=8?usual_mask[channels]:(uint32_t)((1u<<channels)-1);
+}
 
 static unsigned bit_count(uint32_t mask)
 {
@@ -53,7 +60,7 @@ static void fold_weights(PwAudioMixStream *stream)
 {
     const PwAudioMixFormat *format=&stream->format;
     uint32_t mask=format->channel_mask;
-    if(bit_count(mask)<format->channels)mask=usual_mask[format->channels];
+    if(bit_count(mask)<format->channels)mask=usual_layout(format->channels);
     for(unsigned channel=0;channel<format->channels;channel++) {
         uint32_t speaker=mask&-mask;
         float left=0,right=0;

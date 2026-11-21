@@ -19,7 +19,10 @@
 
 enum {
     PW_AUDIO_MIX_RATE=48000,
-    PW_AUDIO_MIX_MAX_CHANNELS=8,
+    /* every speaker position a WAVEFORMATEXTENSIBLE mask names: Wine plays a
+     * spatial audio bed (ISpatialAudioClient's static objects) as one stream
+     * with a channel per object, up to 13 */
+    PW_AUDIO_MIX_MAX_CHANNELS=18,
     PW_AUDIO_MIX_MIN_RATE=1000,PW_AUDIO_MIX_MAX_RATE=384000,
     /* PCM: 8-bit unsigned, 16/24/32-bit signed little-endian; FLOAT: 32-bit */
     PW_AUDIO_MIX_PCM=1,PW_AUDIO_MIX_FLOAT=3,

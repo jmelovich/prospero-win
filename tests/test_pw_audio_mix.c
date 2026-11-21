@@ -28,7 +28,11 @@ static void test_format_check(void)
     for(uint16_t bits=8;bits<=32;bits+=8){f=pcm(44100,1,bits);assert(pw_audio_mix_format_check(&f)==PW_OK);}
     f=pcm(48000,2,12);assert(pw_audio_mix_format_check(&f)==PW_ERR_UNSUPPORTED);
     f=pcm(48000,0,16);assert(pw_audio_mix_format_check(&f)==PW_ERR_UNSUPPORTED);
-    f=pcm(48000,9,16);assert(pw_audio_mix_format_check(&f)==PW_ERR_UNSUPPORTED);
+    /* every speaker position a WAVEFORMATEXTENSIBLE mask names, and no more */
+    f=pcm(48000,9,16);assert(pw_audio_mix_format_check(&f)==PW_OK);
+    f=pcm(48000,12,32);f.encoding=PW_AUDIO_MIX_FLOAT;assert(pw_audio_mix_format_check(&f)==PW_OK);
+    f=pcm(48000,18,16);assert(pw_audio_mix_format_check(&f)==PW_OK);
+    f=pcm(48000,19,16);assert(pw_audio_mix_format_check(&f)==PW_ERR_UNSUPPORTED);
     f=pcm(999,2,16);assert(pw_audio_mix_format_check(&f)==PW_ERR_UNSUPPORTED);
     f=pcm(384001,2,16);assert(pw_audio_mix_format_check(&f)==PW_ERR_UNSUPPORTED);
     f=pcm(1000,2,16);assert(pw_audio_mix_format_check(&f)==PW_OK);
@@ -41,7 +45,7 @@ static void test_format_check(void)
 
 static void test_init_errors(void)
 {
-    PwAudioMixStream s;uint8_t ring[16];
+    PwAudioMixStream s;uint8_t ring[16]={0};
     PwAudioMixFormat f=pcm(48000,2,16),bad=pcm(48000,2,12);
     assert(pw_audio_mix_stream_init(NULL,&f,ring,4)==PW_ERR_PRECONDITION);
     assert(pw_audio_mix_stream_init(&s,&f,NULL,4)==PW_ERR_PRECONDITION);
@@ -169,6 +173,32 @@ static void test_channel_folding(void)
     assert(pw_audio_mix_stream_init(&s,&f,(const uint8_t *)wide,2)==PW_OK);s.held=2;
     assert(mix(&s,2)==2);
     assert(near(mixed[2],0.5f*side) && near(mixed[3],0.5f*side*2));
+
+    /* a spatial audio bed: Wine's ISpatialAudioClient opens one float
+     * channel per static object it maps, 12 for GTA V Enhanced's objects
+     * (dwChannelMask 0x2d737); the frames here are in mask order, FL FR FC
+     * BL BR BC SL SR TFL TFR TBL TBR */
+    float bed[2*12]={0};
+    for(int channel=0;channel<12;channel++)bed[channel]=0.25f;
+    f=pcm(48000,12,32);f.encoding=PW_AUDIO_MIX_FLOAT;f.channel_mask=0x2d737;
+    assert(pw_audio_mix_stream_init(&s,&f,(const uint8_t *)bed,2)==PW_OK);s.held=2;
+    assert(mix(&s,2)==2);
+    /* each side: its front at full level, its back, side and two top speakers
+     * at -3 dB, and the two centres at -3 dB on both sides */
+    assert(near(mixed[2],0.25f+0.25f*side*6) && near(mixed[3],0.25f+0.25f*side*6));
+    float gain12[12];
+    for(int channel=0;channel<12;channel++)gain12[channel]=channel==0?1:0;
+    assert(pw_audio_mix_set_gain(&s,gain12,12)==PW_OK);
+    pw_audio_mix_stream_reset(&s);s.offset=0;s.held=2;
+    assert(mix(&s,2)==2);
+    assert(near(mixed[2],0.25f) && mixed[3]==0);
+
+    /* past eight channels with no usable mask: the first speaker positions in order */
+    int16_t nine[2*9]={0,0,0,0,0,0,0,0,16384, 0,0,0,0,0,0,0,0,0};
+    f=pcm(48000,9,16);
+    assert(pw_audio_mix_stream_init(&s,&f,(const uint8_t *)nine,2)==PW_OK);s.held=2;
+    assert(mix(&s,2)==2);
+    assert(near(mixed[2],0.5f*side) && near(mixed[3],0.5f*side));   /* the ninth is back centre */
 
     /* an unknown speaker bit plays nowhere */
     int16_t odd[2*2]={16384,16384, 0,0};
