@@ -322,7 +322,7 @@ static NTSTATUS ps5_create_stream(void *args)
     stream->bufsize_frames = muldiv(params->duration, params->fmt->nSamplesPerSec, 10000000);
     if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
-    size = stream->bufsize_frames * params->fmt->nBlockAlign;
+    size = (SIZE_T)stream->bufsize_frames * params->fmt->nBlockAlign;
     if (!stream->bufsize_frames ||
         NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
                                 &size, MEM_COMMIT, PAGE_READWRITE))
