@@ -848,3 +848,6 @@ wine/patches/1041-sechost-deliver-hosted-drivers-device-events-in-the-process.pa
 tests/test_wine_device_events.py
 wine/patches/1042-amd-ags-x64-add-a-built-in-amd-gpu-services-library.patch
 tests/test_wine_amd_ags.py
+wine/patches/1043-kernelbase-ps5-answer-for-the-console-of-a-program-without-a-terminal.patch
+tests/test_wine_console_title.py
+tests/wine_console_title.c
