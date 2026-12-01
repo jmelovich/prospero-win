@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Tue, 1 Dec 2026 08:33:00 +0100
+Subject: [PATCH] ntdll: Write current-process memory in-process on PS5.
+
+NtReadVirtualMemory handles GetCurrentProcess() directly in-process, but
+NtWriteVirtualMemory always forwarded to wineserver write_process_memory.
+On PS5 there is no ptrace or process_vm_writev, so self-writes via
+WriteProcessMemory / NtWriteVirtualMemory failed (breaking API hookers
+that write trampoline jumps via NtWriteVirtualMemory).
+
+On __PROSPERO__, handle process == GetCurrentProcess() in-process with
+virtual_check_buffer_for_write and memmove.
+---
+--- a/dlls/ntdll/unix/virtual.c	2026-12-01 08:38:11.946873917 +0100
++++ b/dlls/ntdll/unix/virtual.c	2026-12-01 08:38:11.947279587 +0100
+@@ -8007,7 +8007,27 @@
+ {
+     unsigned int status;
+ 
+-    if (virtual_check_buffer_for_read( buffer, size ))
++    if (!virtual_check_buffer_for_read( buffer, size ))
++    {
++        status = STATUS_PARTIAL_COPY;
++        size = 0;
++    }
++#ifdef __PROSPERO__
++    else if (process == GetCurrentProcess())
++    {
++        if (virtual_check_buffer_for_write( addr, size ))
++        {
++            memmove( addr, buffer, size );
++            status = STATUS_SUCCESS;
++        }
++        else
++        {
++            status = STATUS_PARTIAL_COPY;
++            size = 0;
++        }
++    }
++#endif
++    else
+     {
+         SERVER_START_REQ( write_process_memory )
+         {
+@@ -8019,11 +8039,6 @@
+         }
+         SERVER_END_REQ;
+     }
+-    else
+-    {
+-        status = STATUS_PARTIAL_COPY;
+-        size = 0;
+-    }
+     if (bytes_written) *bytes_written = size;
+     return status;
+ }

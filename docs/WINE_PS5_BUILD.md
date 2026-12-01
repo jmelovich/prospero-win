@@ -281,6 +281,7 @@ before evaluating a candidate built from that cache.
 | 1046 | `ntdll` (PS5): in `map_image_into_view`, relocate 64-bit images with `image_info->map_addr` directly to their actual 40-bit load address `ptr` and write `ptr` into `OptionalHeader.ImageBase` instead of the server's 47-bit `0x6ffff...` dynamic base, so callers inspecting `ntdll.dll` or module PE headers do not fault on an unreachable address |
 | 1047 | `ntdll` (PS5): in `find_reserved_free_area`, cap `top_down` allocations at `0x8e00000000` (leaving 8 GiB of free reserved headroom below the 512 GiB high-area ceiling at `0x9000000000`) so callers scanning upward from top-down DLLs like `ntdll.dll` for ±2 GiB hook trampolines find free reserved memory instead of hitting the VA ceiling |
 | 1048 | `ntdll` (PS5): in `virtual_init_user_shared_data`, populate `NtSystemRoot` (`L"C:\\windows"`), `NtProductType` (`NtProductWinNt`), `ProductTypeIsValid`, and Windows 10 version fields (`10.0.19045`) directly at init time, since `wineboot` is not started in a title and callers reading `0x7ffe0030` directly (such as `wintrust.dll` / Authenticode lookups) otherwise see an empty system root |
+| 1049 | `ntdll` (PS5): in `NtWriteVirtualMemory`, handle `process == GetCurrentProcess()` directly in-process via `virtual_check_buffer_for_write` and `memmove` (matching `NtReadVirtualMemory`), since `wineserver`'s `write_process_memory` cannot use `ptrace` or `process_vm_writev` on PS5 |
 
 ## Allocator
 
