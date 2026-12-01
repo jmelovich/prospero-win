@@ -150,6 +150,13 @@ Public License 2.0 (`LICENSES/MPL-2.0.txt`); `SOURCES.txt` names the dated
 file and its SHA-256. A package without `libgnutls.prx` carries none of
 these.
 
+`wintrust.dll` (patch 1051) also carries nine root certificates, the
+VeriSign, thawte and GeoTrust roots behind older Authenticode signatures,
+compiled in from the DER files Microsoft publishes for its root program
+(`dlls/wintrust/codesign_roots.h` names each one's subject and SHA-1).
+Root certificates are public keys and names, published to be copied; they
+carry no licence terms of their own.
+
 ## The Vulkan driver: `libvulkan.prx`
 
 `libvulkan.prx` is RADV, Mesa's Vulkan driver for AMD GPUs, from the
