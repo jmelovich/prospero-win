@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Tue, 1 Dec 2026 08:32:00 +0100
+Subject: [PATCH] ntdll: Populate KUSER_SHARED_DATA system root and OS version on PS5.
+
+In a PS5 title wineboot is not started, so KUSER_SHARED_DATA.NtSystemRoot
+(0x7ffe0030) and the OS version fields remained zeroed. Callers that build
+system DLL paths from KUSER_SHARED_DATA.NtSystemRoot (such as Authenticode
+checks loading \System32\wintrust.dll) failed with STATUS_DLL_NOT_FOUND.
+
+Initialize NtSystemRoot to L"C:\windows", NtProductType to NtProductWinNt,
+and the OS version fields to Windows 10 (10.0.19045) in
+virtual_init_user_shared_data on __PROSPERO__.
+---
+--- a/dlls/ntdll/unix/virtual.c	2026-12-01 08:38:11.930284305 +0100
++++ b/dlls/ntdll/unix/virtual.c	2026-12-01 08:38:11.930662766 +0100
+@@ -5270,6 +5270,17 @@
+     case IMAGE_FILE_MACHINE_ARM64: data->NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM64; break;
+     }
+ 
++#ifdef __PROSPERO__
++    {
++        static const WCHAR sysrootW[] = { 'C',':','\\','w','i','n','d','o','w','s',0 };
++        memcpy( data->NtSystemRoot, sysrootW, sizeof(sysrootW) );
++        data->NtProductType = NtProductWinNt;
++        data->ProductTypeIsValid = TRUE;
++        data->NtMajorVersion = 10;
++        data->NtMinorVersion = 0;
++        data->NtBuildNumber = 19045;
++    }
++#endif
+     init_shared_data_cpuinfo( data );
+     munmap( data, sizeof(*data) );
+ }

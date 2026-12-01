@@ -893,5 +893,6 @@ wine/patches/1044-win32u-ps5-say-nothing-of-a-controller-connected-before-the-pr
 wine/patches/1045-ntdll-emulate-umip-instructions-on-x86-64.patch
 wine/patches/1046-ntdll-ps5-relocate-64-bit-images-to-actual-load-address.patch
 wine/patches/1047-ntdll-ps5-leave-headroom-above-top-down-allocations.patch
+wine/patches/1048-ntdll-ps5-populate-kuser-shared-data-sysroot-and-version.patch
 tests/test_wine_console_title.py
 tests/wine_console_title.c
