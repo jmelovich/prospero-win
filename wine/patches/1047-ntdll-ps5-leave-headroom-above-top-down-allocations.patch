@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Tue, 1 Dec 2026 08:31:00 +0100
+Subject: [PATCH] ntdll: Leave headroom above top-down allocations on PS5.
+
+Top-down DLL mappings (starting with ntdll.dll) were placed flush against
+the 512 GiB high-area ceiling (0x9000000000). API hookers that scan upward
+from an exported ntdll function in 4 KiB steps to allocate a +-2 GiB
+trampoline via NtAllocateVirtualMemory then probed hundreds of thousands
+of unreserved pages above 0x9000000000 and failed.
+
+Cap top-down reserved allocations at 0x8e00000000 on __PROSPERO__ when the
+requested range fits below it, leaving 8 GiB of pre-reserved free headroom
+above top-down DLLs. Apply the cap before rounding `end` to `align_mask`
+so that `(end - size)` stays 64 KiB aligned (matching Windows PE image
+allocation granularity).
+---
+--- a/dlls/ntdll/unix/virtual.c	2026-12-01 08:38:11.913046188 +0100
++++ b/dlls/ntdll/unix/virtual.c	2026-12-01 14:02:00.000000000 +0100
+@@ -2107,6 +2107,15 @@
+     void *start;
+ 
+     base = ROUND_ADDR( (char *)base + align_mask, align_mask );
++#ifdef __PROSPERO__
++    /* Leave 8 GiB of free reserved headroom at the top of the 512 GiB high
++     * area (0x8e00000000..0x9000000000) so callers scanning upward from
++     * top-down DLLs (such as ntdll.dll) for +-2 GiB hook trampolines find
++     * free reserved space instead of hitting the VA ceiling. Apply before
++     * aligning end so that (end - size) respects align_mask (64 KiB). */
++    if (top_down && (char *)end > (char *)0x8e00000000ull && (char *)base + size <= (char *)0x8e00000000ull)
++        end = (void *)0x8e00000000ull;
++#endif
+     end = (char *)ROUND_ADDR( (char *)end - size, align_mask ) + size;
+ 
+     if (top_down)
