@@ -895,5 +895,6 @@ wine/patches/1046-ntdll-ps5-relocate-64-bit-images-to-actual-load-address.patch
 wine/patches/1047-ntdll-ps5-leave-headroom-above-top-down-allocations.patch
 wine/patches/1048-ntdll-ps5-populate-kuser-shared-data-sysroot-and-version.patch
 wine/patches/1049-ntdll-ps5-write-current-process-memory-in-process.patch
+wine/patches/1050-ntdll-ps5-dispatch-raw-syscalls-via-sigsys.patch
 tests/test_wine_console_title.py
 tests/wine_console_title.c
