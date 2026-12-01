@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Tue, 1 Dec 2026 21:24:00 +0100
+Subject: [PATCH] ntdll: Dispatch raw Windows syscalls via kstuff-ng SUD on PS5.
+
+On PS5, an inline x86-64 syscall instruction outside libkernel normally
+terminates the process. Opt each Wine thread into kstuff-ng Syscall User
+Dispatch (kekcall #8, KSTUFF_KEKCALL_SET_SUD) in init_syscall_frame,
+whitelisting libkernel.sprx text and pointing the kernel trampoline at
+pw_sud_trampoline. A payload without kekcall #8 fails with ENOSYS (or
+treats the call as getppid) and startup continues normally.
+
+pw_sud_trampoline populates the thread syscall_frame, restores the
+Windows registers (including normalized r10 and original rsp/rdi) from
+struct kstuff_sud_context, and jumps directly to
+__wine_syscall_dispatcher_prolog_end.
+---
+--- a/dlls/ntdll/unix/signal_x86_64.c	2026-12-01 21:23:42.528837737 +0100
++++ b/dlls/ntdll/unix/signal_x86_64.c	2026-12-01 21:24:29.909173370 +0100
+@@ -98,6 +98,30 @@
+ extern int sceKernelGetModuleInfo( int32_t handle, void *info );
+ static struct native_libkernel_entries pw_native_kernel;
+ static unsigned int pw_native_caps;
++static uintptr_t pw_sud_allow_start;
++static size_t pw_sud_allow_len;
++
++/* Invoke kstuff-ng kekcall #8 (KSTUFF_KEKCALL_SET_SUD) through libkernel's
++ * syscall instruction. ABI:
++ *   rax = SYS_getppid | (8ULL << 32) = 0x800000027
++ *   rdi = mode (0=off, 1=on, 2=query)
++ *   rsi = allow_start, rdx = allow_len
++ *   r8  = selector (NULL = always dispatch outside allow range)
++ *   r9  = handler (userland trampoline entry point) */
++extern long pw_sud_kekcall( uintptr_t entry, uint64_t mode, uint64_t allow_start,
++                            uint64_t allow_len, uint64_t selector, uint64_t handler );
++__ASM_GLOBAL_FUNC( pw_sud_kekcall,
++                   "movq %rdi,%r11\n\t"
++                   "movabsq $0x800000027,%rax\n\t"
++                   "movq %rsi,%rdi\n\t"
++                   "movq %rdx,%rsi\n\t"
++                   "movq %rcx,%rdx\n\t"
++                   "xorl %r10d,%r10d\n\t"
++                   "subq $8,%rsp\n\t"
++                   "callq *%r11\n\t"
++                   "addq $8,%rsp\n\t"
++                   "ret" )
++extern void pw_sud_trampoline(void);
+ 
+ /* Runs system call NUMBER through the syscall instruction at ENTRY, inside
+  * libkernel (the kernel refuses one anywhere else). The stub's own error
+@@ -129,6 +153,27 @@
+     if (sceKernelGetModuleInfo( 0x2001, info )) return;
+     native_libkernel_resolve( info, sizeof(info), (uintptr_t)getppid,
+                               (uintptr_t)sysarch, &ops, &pw_native_kernel );
++    if (pw_native_kernel.syscall)
++    {
++        uint32_t count = 0;
++        memcpy( &count, info + 0x148, sizeof(count) );
++        if (count > 4) count = 4;
++        for (unsigned i = 0; i < count; i++)
++        {
++            const unsigned char *seg = info + 0x108 + i * 16;
++            uint64_t start = 0;
++            uint32_t seg_size = 0, prot = 0;
++            memcpy( &start, seg, sizeof(start) );
++            memcpy( &seg_size, seg + 8, sizeof(seg_size) );
++            memcpy( &prot, seg + 12, sizeof(prot) );
++            if ((prot & 4) && pw_native_kernel.syscall >= start && pw_native_kernel.syscall < start + seg_size)
++            {
++                pw_sud_allow_start = start;
++                pw_sud_allow_len = seg_size;
++                break;
++            }
++        }
++    }
+ }
+ static int pw_native_sigaction( int signal, const struct sigaction *action,
+                                 struct sigaction *previous )
+@@ -3464,6 +3509,19 @@
+     if (amd64_get_fsbase( &thread_data->pthread_teb ) || !thread_data->pthread_teb)
+         _exit( 127 );
+     if (amd64_set_gsbase( teb )) _exit( 127 );
++    if (pw_native_kernel.syscall && pw_sud_allow_len)
++    {
++        long sud_ret = pw_sud_kekcall( pw_native_kernel.syscall, 1 /* KSTUFF_SUD_MODE_ON */,
++                                       pw_sud_allow_start, pw_sud_allow_len,
++                                       0, (uintptr_t)pw_sud_trampoline );
++        if (sud_ret != 0)
++        {
++            if (errno == ENOMEM)
++                ERR_(seh)( "kstuff SUD slot table full (ENOMEM) on thread init\n" );
++            else
++                TRACE_(seh)( "kstuff SUD enable returned %ld errno=%d\n", sud_ret, errno );
++        }
++    }
+ #else
+     amd64_set_gsbase( teb );
+     amd64_get_fsbase( &thread_data->pthread_teb );
+@@ -4088,4 +4146,51 @@
+ __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_gs_load_ptr"),
+                       __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_gs_load") )
+ 
++#ifdef __PROSPERO__
++/***********************************************************************
++ *           pw_sud_trampoline
++ *
++ * Entry point for kstuff-ng Syscall User Dispatch (kekcall #8).
++ * Entered with %rdi pointing to struct kstuff_sud_context pushed below
++ * the caller's 128-byte red zone and %rsp below that context. Populates
++ * the thread's syscall_frame, restores the original Windows registers
++ * (including normalized %r10 and original %rsp/%rdi), and jumps directly
++ * into __wine_syscall_dispatcher_prolog_end.
++ */
++__ASM_GLOBAL_FUNC( pw_sud_trampoline,
++                   "movq %gs:0x378,%rcx\n\t"       /* thread_data->syscall_frame */
++                   "movq 0x78(%rdi),%rax\n\t"      /* ctx->rip */
++                   "movq %rax,0x10(%rcx)\n\t"      /* frame->rcx = ctx->rip */
++                   "addq $0xb,%rax\n\t"
++                   "movq %rax,0x70(%rcx)\n\t"      /* frame->rip = ctx->rip + 0xb */
++                   "movq 0x80(%rdi),%r11\n\t"      /* ctx->rflags */
++                   "movq %r11,0x80(%rcx)\n\t"      /* frame->eflags = ctx->rflags */
++                   "xorl %edx,%edx\n\t"
++                   "movq %gs:0x330,%rax\n\t"       /* &instrumentation_callback */
++                   "testq %rax,%rax\n\t"
++                   "jz 1f\n\t"
++                   "cmpq $0,(%rax)\n\t"
++                   "jz 1f\n\t"
++                   "orl $0x10000,%edx\n"            /* RESTORE_FLAGS_INSTRUMENTATION */
++                   "1:\ttestq $0x100,%r11\n\t"    /* EFLAGS.TF */
++                   "jz 2f\n\t"
++                   "orl $0x100001,%edx\n"           /* CONTEXT_CONTROL */
++                   "2:\tmovl %edx,0xb4(%rcx)\n\t" /* frame->restore_flags */
++                   "movq 0x30(%rdi),%rax\n\t"      /* ctx->rax (Windows syscall number) */
++                   "movq 0x48(%rdi),%r10\n\t"      /* ctx->r10 (1st arg, normalized) */
++                   "movq 0x10(%rdi),%rdx\n\t"      /* ctx->rdx (2nd arg) */
++                   "movq 0x20(%rdi),%r8\n\t"       /* ctx->r8  (3rd arg) */
++                   "movq 0x28(%rdi),%r9\n\t"       /* ctx->r9  (4th arg) */
++                   "movq 0x38(%rdi),%rbx\n\t"      /* ctx->rbx */
++                   "movq 0x40(%rdi),%rbp\n\t"      /* ctx->rbp */
++                   "movq 0x08(%rdi),%rsi\n\t"      /* ctx->rsi */
++                   "movq 0x58(%rdi),%r12\n\t"      /* ctx->r12 */
++                   "movq 0x60(%rdi),%r13\n\t"      /* ctx->r13 */
++                   "movq 0x68(%rdi),%r14\n\t"      /* ctx->r14 */
++                   "movq 0x70(%rdi),%r15\n\t"      /* ctx->r15 */
++                   "movq 0x88(%rdi),%rsp\n\t"      /* ctx->rsp (original userland RSP) */
++                   "movq 0x00(%rdi),%rdi\n\t"      /* ctx->rdi (must be last) */
++                   "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_prolog_end") )
++#endif
++
+ #endif  /* __x86_64__ */
