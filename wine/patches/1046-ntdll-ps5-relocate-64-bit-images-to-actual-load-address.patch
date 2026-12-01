@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Tue, 1 Dec 2026 08:30:00 +0100
+Subject: [PATCH] ntdll: Relocate 64-bit images to their actual load address on PS5.
+
+The server assigns 64-bit dynamic bases above 0x6ffff0000000, outside the
+PS5 40-bit user address space. map_image_into_view then maps the view at
+a 40-bit address ptr, but still relocated the image and wrote
+OptionalHeader.ImageBase using image_info->map_addr. Modules that inspect
+ntdll.dll or their own PE header (including ntdll itself, which is never
+relocated a second time by the loader) read the unreachable 47-bit base
+and fault.
+
+On __PROSPERO__, when a 64-bit image has image_info->map_addr set and is
+mapped at a different address ptr, relocate directly to ptr and record
+ptr in OptionalHeader.ImageBase.
+---
+--- a/dlls/ntdll/unix/virtual.c	2026-12-01 08:37:25.924630503 +0100
++++ b/dlls/ntdll/unix/virtual.c	2026-12-01 08:38:11.895942988 +0100
+@@ -3855,23 +3855,31 @@
+ 
+     /* relocate to dynamic base */
+ 
+-    if (image_info->map_addr && (delta = image_info->map_addr - image_info->base))
+     {
+-        TRACE_(module)( "relocating %s dynamic base %lx -> %lx mapped at %p\n", debugstr_us(nt_name),
+-                        (ULONG_PTR)image_info->base, (ULONG_PTR)image_info->map_addr, ptr );
+-
+-        if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+-            ((IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase = image_info->map_addr;
+-        else
+-            ((IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase = image_info->map_addr;
+-
+-        if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC )))
++        ULONG_PTR target_base = image_info->map_addr;
++#ifdef __PROSPERO__
++        if (target_base && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
++            (ULONG_PTR)ptr != target_base)
++            target_base = (ULONG_PTR)ptr;
++#endif
++        if (target_base && (delta = target_base - image_info->base))
+         {
+-            IMAGE_BASE_RELOCATION *rel = (IMAGE_BASE_RELOCATION *)(ptr + dir->VirtualAddress);
+-            IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
++            TRACE_(module)( "relocating %s dynamic base %lx -> %lx mapped at %p\n", debugstr_us(nt_name),
++                            (ULONG_PTR)image_info->base, target_base, ptr );
+ 
+-            while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
+-                rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
++            if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
++                ((IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase = target_base;
++            else
++                ((IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase = target_base;
++
++            if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC )))
++            {
++                IMAGE_BASE_RELOCATION *rel = (IMAGE_BASE_RELOCATION *)(ptr + dir->VirtualAddress);
++                IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
++
++                while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
++                    rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
++            }
+         }
+     }
+ 
