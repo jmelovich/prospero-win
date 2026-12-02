@@ -323,7 +323,8 @@ static NTSTATUS ps5_create_stream(void *args)
     if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
     size = (SIZE_T)stream->bufsize_frames * params->fmt->nBlockAlign;
-    if (!stream->bufsize_frames ||
+    /* render and capture keep byte offsets into the ring in 32 bits */
+    if (!stream->bufsize_frames || size > 0xffffffff ||
         NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
                                 &size, MEM_COMMIT, PAGE_READWRITE))
     {
@@ -656,11 +657,11 @@ static NTSTATUS ps5_get_render_buffer(void *args)
     if (!frames)
         return unlock_result(&params->result, S_OK);
 
-    if (stream->mix.held + frames > stream->bufsize_frames)
+    if (frames > stream->bufsize_frames - stream->mix.held)
         return unlock_result(&params->result, AUDCLNT_E_BUFFER_TOO_LARGE);
 
     write_pos = (stream->mix.offset + stream->mix.held) % stream->bufsize_frames;
-    if (write_pos + frames > stream->bufsize_frames)
+    if (frames > stream->bufsize_frames - write_pos)
     {
         if (stream->tmp_buffer_frames < frames)
         {
