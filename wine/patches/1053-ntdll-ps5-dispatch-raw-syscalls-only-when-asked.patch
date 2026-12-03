@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Thu, 3 Dec 2026 19:30:00 +0100
+Subject: [PATCH] ntdll: Dispatch raw syscalls via kstuff-ng SUD only when asked.
+
+Opting a process into kstuff-ng Syscall User Dispatch moves it onto a
+sysent table in which every syscall below 0x200 is hooked, so each
+syscall the process makes, including Wine's own through libkernel,
+takes kstuff's int3 round trip. That costs syscall-heavy games most of
+their frame rate: Cyberpunk 2077's benchmark falls from 34.8 to 9.2 fps
+(Ray Tracing: Low, 1080p, no frame cap).
+
+Only a game that issues raw syscalls from its own code needs dispatch
+(Denuvo issues a handful). Turn it on only when the environment has
+PW_SYSCALL_DISPATCH=1; any other game runs on the normal table, where a
+raw syscall ends the process as it did before dispatch existed.
+---
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -142,6 +142,12 @@
+ unsigned int __wine_prospero_native_wow64_caps( unsigned int version )
+ {
+     return version == 1 ? __atomic_load_n( &pw_native_caps, __ATOMIC_ACQUIRE ) : 0;
++}
++
++static int pw_syscall_dispatch_wanted(void)
++{
++    const char *value = getenv( "PW_SYSCALL_DISPATCH" );
++    return value && !strcmp( value, "1" );
+ }
+ 
+ static void pw_native_resolve_kernel(void)
+@@ -153,7 +159,11 @@
+     if (sceKernelGetModuleInfo( 0x2001, info )) return;
+     native_libkernel_resolve( info, sizeof(info), (uintptr_t)getppid,
+                               (uintptr_t)sysarch, &ops, &pw_native_kernel );
+-    if (pw_native_kernel.syscall)
++    /* With syscall dispatch on, kstuff-ng hooks every syscall the process makes,
++     * not only raw ones from game code, which costs syscall-heavy games most of
++     * their frame rate. Only a game that issues raw syscalls needs it: the
++     * profile asks for it with PW_SYSCALL_DISPATCH=1. */
++    if (pw_native_kernel.syscall && pw_syscall_dispatch_wanted())
+     {
+         uint32_t count = 0;
+         memcpy( &count, info + 0x148, sizeof(count) );
