@@ -897,5 +897,6 @@ wine/patches/1048-ntdll-ps5-populate-kuser-shared-data-sysroot-and-version.patch
 wine/patches/1049-ntdll-ps5-write-current-process-memory-in-process.patch
 wine/patches/1050-ntdll-ps5-dispatch-raw-syscalls-via-sud.patch
 wine/patches/1051-wintrust-trust-code-signing-roots-left-out-of-tls-bundles.patch
+wine/patches/1052-d3dx11-implement-d3dx11createshaderresourceviewfrommemory.patch
 tests/test_wine_console_title.py
 tests/wine_console_title.c

@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Thu, 3 Dec 2026 00:10:00 +0100
+Subject: [PATCH] d3dx11: Implement D3DX11CreateShaderResourceViewFromMemory.
+
+D3DX11CreateShaderResourceViewFromMemory was a stub that returned
+E_NOTIMPL and no view. Games that load their textures this way get no
+textures: Dungeons & Dragons: Chronicles of Mystara quits after its
+first frame, and DRAGON BALL XENOVERSE 2 dereferences the NULL view it
+keeps for the texture and crashes.
+
+The texture is now made from the image as D3DX11CreateTextureFromMemory
+makes it, with the same load info, and the view shows every mip level of
+it in its format. As native d3dx11_43 does, a cube texture gets a cube
+view and any other 2D texture a 2D view, which shows only the first
+slice of an array texture. The view holds the only reference to the
+texture. The argument checks, the hresult output and the unimplemented
+thread pump are as in D3DX11CreateTextureFromMemory.
+---
+ dlls/d3dx11_43/Makefile.in    |   2 +-
+ dlls/d3dx11_43/tests/d3dx11.c | 173 ++++++++++++++++++++++++++++++++++++++++++
+ dlls/d3dx11_43/texture.c      |  75 +++++++++++++++++-
+ 3 files changed, 247 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/d3dx11_43/Makefile.in b/dlls/d3dx11_43/Makefile.in
+index e49a8c1..5c21a5f 100644
+--- a/dlls/d3dx11_43/Makefile.in
++++ b/dlls/d3dx11_43/Makefile.in
+@@ -1,7 +1,7 @@
+ EXTRADEFS = -DD3DX11_SDK_VERSION=43
+ MODULE = d3dx11_43.dll
+ IMPORTLIB = d3dx11
+-IMPORTS   = d3dcompiler gdi32 ole32 user32
++IMPORTS   = d3dcompiler dxguid gdi32 ole32 user32
+ PARENTSRC = ../d3dx9_36
+ DELAYIMPORTS = windowscodecs
+ 
+diff --git a/dlls/d3dx11_43/tests/d3dx11.c b/dlls/d3dx11_43/tests/d3dx11.c
+index edacf4e..2051103 100644
+--- a/dlls/d3dx11_43/tests/d3dx11.c
++++ b/dlls/d3dx11_43/tests/d3dx11.c
+@@ -3325,6 +3325,178 @@ static void check_dds_dxt10_format_image_info(unsigned int line, DXGI_FORMAT for
+ #define check_dds_dxt10_format_unsupported(format, expected_hr) \
+     check_dds_dxt10_format_image_info(__LINE__, format, DXGI_FORMAT_UNKNOWN, expected_hr, FALSE)
+ 
++/* Checks the view and its texture, then releases the view. */
++static void check_shader_resource_view(ID3D11ShaderResourceView *view, const struct test_image *image,
++        unsigned int line)
++{
++    D3D11_SHADER_RESOURCE_VIEW_DESC desc;
++    D3D11_SRV_DIMENSION expected_dimension;
++    D3D11_TEXTURE2D_DESC desc_2d;
++    D3D11_TEXTURE3D_DESC desc_3d;
++    ID3D11Texture2D *texture_2d;
++    ID3D11Texture3D *texture_3d;
++    ID3D11Resource *resource;
++    unsigned int mip_levels;
++    DXGI_FORMAT format;
++    ULONG refcount;
++
++    ID3D11ShaderResourceView_GetResource(view, &resource);
++    check_resource_info(resource, image, line);
++    check_resource_data(resource, image, line);
++
++    if (SUCCEEDED(ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture3D, (void **)&texture_3d)))
++    {
++        ID3D11Texture3D_GetDesc(texture_3d, &desc_3d);
++        ID3D11Texture3D_Release(texture_3d);
++        expected_dimension = D3D11_SRV_DIMENSION_TEXTURE3D;
++        mip_levels = desc_3d.MipLevels;
++        format = desc_3d.Format;
++    }
++    else
++    {
++        ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&texture_2d);
++        ID3D11Texture2D_GetDesc(texture_2d, &desc_2d);
++        ID3D11Texture2D_Release(texture_2d);
++        /* A 2D view, not an array view, even of an array texture. */
++        if (desc_2d.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE)
++            expected_dimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
++        else
++            expected_dimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++        mip_levels = desc_2d.MipLevels;
++        format = desc_2d.Format;
++    }
++
++    /* The view covers every mip level of the texture, in the texture's format. */
++    ID3D11ShaderResourceView_GetDesc(view, &desc);
++    ok_(__FILE__, line)(desc.Format == format, "Got unexpected Format %#x, expected %#x.\n", desc.Format, format);
++    ok_(__FILE__, line)(desc.ViewDimension == expected_dimension, "Got unexpected ViewDimension %u, expected %u.\n",
++            desc.ViewDimension, expected_dimension);
++    switch (desc.ViewDimension)
++    {
++        case D3D11_SRV_DIMENSION_TEXTURE2D:
++            ok_(__FILE__, line)(!desc.Texture2D.MostDetailedMip && desc.Texture2D.MipLevels == mip_levels,
++                    "Got unexpected mips %u, %u.\n", desc.Texture2D.MostDetailedMip, desc.Texture2D.MipLevels);
++            break;
++        case D3D11_SRV_DIMENSION_TEXTURECUBE:
++            ok_(__FILE__, line)(!desc.TextureCube.MostDetailedMip && desc.TextureCube.MipLevels == mip_levels,
++                    "Got unexpected mips %u, %u.\n", desc.TextureCube.MostDetailedMip, desc.TextureCube.MipLevels);
++            break;
++        case D3D11_SRV_DIMENSION_TEXTURE3D:
++            ok_(__FILE__, line)(!desc.Texture3D.MostDetailedMip && desc.Texture3D.MipLevels == mip_levels,
++                    "Got unexpected mips %u, %u.\n", desc.Texture3D.MostDetailedMip, desc.Texture3D.MipLevels);
++            break;
++        default:
++            break;
++    }
++
++    /* Once the view is gone, the reference GetResource returned is the
++     * texture's last one. */
++    refcount = ID3D11ShaderResourceView_Release(view);
++    ok_(__FILE__, line)(!refcount, "Got unexpected view refcount %lu.\n", refcount);
++    refcount = ID3D11Resource_Release(resource);
++    ok_(__FILE__, line)(!refcount, "Got unexpected texture refcount %lu.\n", refcount);
++}
++
++static void test_create_shader_resource_view(void)
++{
++    ID3D11ShaderResourceView *view;
++    D3DX11_IMAGE_LOAD_INFO load_info;
++    ID3D11Device *device;
++    unsigned int i;
++    HRESULT hr, hr2;
++
++    view = (ID3D11ShaderResourceView *)0xdeadbeef;
++    hr2 = 0xdeadbeef;
++    hr = D3DX11CreateShaderResourceViewFromMemory(NULL, test_bmp_1bpp, sizeof(test_bmp_1bpp), NULL, NULL,
++            &view, &hr2);
++    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
++    ok(hr2 == 0xdeadbeef, "Got unexpected hr2 %#lx.\n", hr2);
++    ok(view == (ID3D11ShaderResourceView *)0xdeadbeef, "Got unexpected view %p.\n", view);
++
++    device = create_device();
++    if (!device)
++    {
++        skip("Failed to create device, skipping tests.\n");
++        return;
++    }
++
++    CoInitialize(NULL);
++
++    view = (ID3D11ShaderResourceView *)0xdeadbeef;
++    hr2 = 0xdeadbeef;
++    hr = D3DX11CreateShaderResourceViewFromMemory(device, NULL, sizeof(test_bmp_1bpp), NULL, NULL, &view, &hr2);
++    ok(hr == E_FAIL, "Got unexpected hr %#lx.\n", hr);
++    ok(hr2 == 0xdeadbeef, "Got unexpected hr2 %#lx.\n", hr2);
++    ok(view == (ID3D11ShaderResourceView *)0xdeadbeef, "Got unexpected view %p.\n", view);
++
++    view = (ID3D11ShaderResourceView *)0xdeadbeef;
++    hr2 = 0xdeadbeef;
++    hr = D3DX11CreateShaderResourceViewFromMemory(device, test_bmp_1bpp, 0, NULL, NULL, &view, &hr2);
++    ok(hr == E_FAIL, "Got unexpected hr %#lx.\n", hr);
++    ok(hr == hr2, "Got unexpected hr2 %#lx.\n", hr2);
++    ok(view == (ID3D11ShaderResourceView *)0xdeadbeef, "Got unexpected view %p.\n", view);
++
++    view = (ID3D11ShaderResourceView *)0xdeadbeef;
++    hr2 = 0xdeadbeef;
++    hr = D3DX11CreateShaderResourceViewFromMemory(device, test_bmp_1bpp, sizeof(test_bmp_1bpp) - 1, NULL, NULL,
++            &view, &hr2);
++    ok(hr == E_FAIL, "Got unexpected hr %#lx.\n", hr);
++    ok(hr == hr2, "Got unexpected hr2 %#lx.\n", hr2);
++    ok(view == (ID3D11ShaderResourceView *)0xdeadbeef, "Got unexpected view %p.\n", view);
++
++    for (i = 0; i < ARRAY_SIZE(test_image); ++i)
++    {
++        winetest_push_context("Test %u", i);
++
++        hr2 = 0xdeadbeef;
++        view = NULL;
++        hr = D3DX11CreateShaderResourceViewFromMemory(device, test_image[i].data, test_image[i].size, NULL, NULL,
++                &view, &hr2);
++        ok(hr == hr2, "Got unexpected hr2 %#lx.\n", hr2);
++        ok(hr == S_OK || broken(hr == E_FAIL && test_image[i].expected_info.ImageFileFormat == D3DX11_IFF_WMP),
++                "Got unexpected hr %#lx.\n", hr);
++        ok(hr != S_OK || view, "Got no view.\n");
++        if (hr == S_OK && view)
++        {
++            check_shader_resource_view(view, test_image + i, __LINE__);
++        }
++
++        load_info = d3dx11_default_load_info;
++        hr2 = 0xdeadbeef;
++        view = NULL;
++        hr = D3DX11CreateShaderResourceViewFromMemory(device, test_image[i].data, test_image[i].size, &load_info,
++                NULL, &view, &hr2);
++        ok(hr == hr2, "Got unexpected hr2 %#lx.\n", hr2);
++        ok(hr == S_OK || broken(hr == E_FAIL && test_image[i].expected_info.ImageFileFormat == D3DX11_IFF_WMP),
++                "Got unexpected hr %#lx.\n", hr);
++        ok(hr != S_OK || view, "Got no view.\n");
++        if (hr == S_OK && view)
++        {
++            check_shader_resource_view(view, test_image + i, __LINE__);
++        }
++
++        winetest_pop_context();
++    }
++
++    hr2 = 0xdeadbeef;
++    add_work_item_count = 0;
++    view = NULL;
++    hr = D3DX11CreateShaderResourceViewFromMemory(device, test_image[0].data, test_image[0].size,
++            NULL, &thread_pump, &view, &hr2);
++    todo_wine ok(add_work_item_count == 1, "Got unexpected add_work_item_count %u.\n", add_work_item_count);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ok(hr == hr2, "Got unexpected hr2 %#lx.\n", hr2);
++    ok(hr != S_OK || view, "Got no view.\n");
++    if (hr == S_OK && view)
++    {
++        check_shader_resource_view(view, test_image, __LINE__);
++    }
++
++    CoUninitialize();
++
++    ok(!ID3D11Device_Release(device), "Unexpected refcount.\n");
++}
++
+ static void test_legacy_dds_header_image_info(void)
+ {
+     struct expected
+@@ -4997,6 +5169,7 @@ START_TEST(d3dx11)
+     test_D3DX11CompileFromFile();
+     test_get_image_info();
+     test_create_texture();
++    test_create_shader_resource_view();
+     test_legacy_dds_header_image_info();
+     test_dxt10_dds_header_image_info();
+     test_image_filters();
+diff --git a/dlls/d3dx11_43/texture.c b/dlls/d3dx11_43/texture.c
+index 5d4eaa4..0aa3d5f 100644
+--- a/dlls/d3dx11_43/texture.c
++++ b/dlls/d3dx11_43/texture.c
+@@ -627,6 +627,64 @@ static HRESULT create_texture(ID3D11Device *device, const void *data, SIZE_T siz
+     return hr;
+ }
+ 
++/* A view of every mip level of the texture, in the format it was made with.
++ * As native, a cube texture gets a cube view and any other 2D texture a 2D
++ * view, which shows only the first slice of an array. The view holds the only
++ * reference to the texture. */
++static HRESULT create_shader_resource_view(ID3D11Device *device, const void *data, SIZE_T size,
++        D3DX11_IMAGE_LOAD_INFO *load_info, ID3D11ShaderResourceView **view)
++{
++    D3D11_SHADER_RESOURCE_VIEW_DESC desc = { 0 };
++    D3D11_RESOURCE_DIMENSION dimension;
++    D3D11_TEXTURE2D_DESC desc_2d;
++    D3D11_TEXTURE3D_DESC desc_3d;
++    ID3D11Texture2D *texture_2d;
++    ID3D11Texture3D *texture_3d;
++    ID3D11Resource *texture;
++    HRESULT hr;
++
++    if (FAILED(hr = create_texture(device, data, size, load_info, &texture)))
++        return hr;
++
++    ID3D11Resource_GetType(texture, &dimension);
++    if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D
++            && SUCCEEDED(ID3D11Resource_QueryInterface(texture, &IID_ID3D11Texture3D, (void **)&texture_3d)))
++    {
++        ID3D11Texture3D_GetDesc(texture_3d, &desc_3d);
++        ID3D11Texture3D_Release(texture_3d);
++        desc.Format = desc_3d.Format;
++        desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
++        desc.Texture3D.MipLevels = desc_3d.MipLevels;
++    }
++    else if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D
++            && SUCCEEDED(ID3D11Resource_QueryInterface(texture, &IID_ID3D11Texture2D, (void **)&texture_2d)))
++    {
++        ID3D11Texture2D_GetDesc(texture_2d, &desc_2d);
++        ID3D11Texture2D_Release(texture_2d);
++        desc.Format = desc_2d.Format;
++        if (desc_2d.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE)
++        {
++            desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
++            desc.TextureCube.MipLevels = desc_2d.MipLevels;
++        }
++        else
++        {
++            desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++            desc.Texture2D.MipLevels = desc_2d.MipLevels;
++        }
++    }
++    else
++    {
++        FIXME("Unhandled resource dimension %d.\n", dimension);
++        ID3D11Resource_Release(texture);
++        return E_NOTIMPL;
++    }
++
++    hr = ID3D11Device_CreateShaderResourceView(device, texture, &desc, view);
++    ID3D11Resource_Release(texture);
++    return hr;
++}
++
+ HRESULT WINAPI D3DX11CreateTextureFromFileA(ID3D11Device *device, const char *src_file,
+         D3DX11_IMAGE_LOAD_INFO *load_info, ID3DX11ThreadPump *pump, ID3D11Resource **texture, HRESULT *hresult)
+ {
+@@ -736,10 +794,23 @@ HRESULT WINAPI D3DX11CreateShaderResourceViewFromMemory(ID3D11Device *device, co
+         SIZE_T data_size, D3DX11_IMAGE_LOAD_INFO *load_info, ID3DX11ThreadPump *pump,
+         ID3D11ShaderResourceView **view, HRESULT *hresult)
+ {
+-    FIXME("device %p, data %p, data_size %Iu, load_info %p, pump %p, view %p, hresult %p stub!\n",
++    HRESULT hr;
++
++    TRACE("device %p, data %p, data_size %Iu, load_info %p, pump %p, view %p, hresult %p.\n",
+             device, data, data_size, load_info, pump, view, hresult);
+ 
+-    return E_NOTIMPL;
++    if (!device)
++        return E_INVALIDARG;
++    if (!data)
++        return E_FAIL;
++
++    if (pump)
++        FIXME("D3DX11 thread pump is currently unimplemented.\n");
++
++    hr = create_shader_resource_view(device, data, data_size, load_info, view);
++    if (hresult)
++        *hresult = hr;
++    return hr;
+ }
+ 
+ HRESULT WINAPI D3DX11CreateTextureFromMemory(ID3D11Device *device, const void *data,
+-- 
+2.43.0
+
