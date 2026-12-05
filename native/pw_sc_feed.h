@@ -16,7 +16,7 @@ enum {
     PW_SC_FEED_FRAME = 64,
     PW_SC_FEED_RETRY_MS = 2000, /* between connection attempts */
     PW_SC_FEED_PING_MS = 250,   /* the payload drops a client silent for 1 s */
-    PW_SC_FEED_STALE_MS = 100,  /* a newer frame than this, or the pad again */
+    PW_SC_FEED_STALE_MS = 250,  /* a newer frame than this, or the pad again (the payload resends every 20 ms) */
 };
 #define PW_SC_FEED_MAGIC 0x31464353u /* "SCF1" */
 enum { PW_SC_FEED_ACTIVE = 0x01, PW_SC_FEED_LINK = 0x02, PW_SC_FEED_IMU = 0x04 };
@@ -56,6 +56,9 @@ typedef struct PwScFeed {
     size_t used;
     PwScFeedFrame frame;
     int have_frame;
+    /* every frame since the last pw_sc_feed_take, oldest first; the oldest go when it is full */
+    PwScFeedFrame queue[64];
+    size_t queued;
     uint64_t connects, frames, resyncs, drops;
 } PwScFeed;
 
@@ -65,6 +68,9 @@ void pw_sc_feed_init(PwScFeed *feed, const PwScFeedOps *ops, const char *title);
  * the title owns the controller and is fresh, 0 otherwise. Never blocks. */
 int pw_sc_feed_poll(PwScFeed *feed, int focused, int64_t now_ms);
 void pw_sc_feed_close(PwScFeed *feed);
+/* Moves the frames that came since the last call into out (oldest first) and returns how many. A press and release
+ * between two of the title's ticks are both there. */
+size_t pw_sc_feed_take(PwScFeed *feed, PwScFeedFrame *out, size_t max);
 
 int pw_sc_feed_decode(const uint8_t frame[PW_SC_FEED_FRAME], PwScFeedFrame *out);
 /* The frame as a DualSense sample, one to one (Steam's own layout, no remapping): face buttons, bumpers, triggers,

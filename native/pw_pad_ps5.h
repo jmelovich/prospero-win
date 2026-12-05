@@ -2,6 +2,7 @@
 #ifndef PW_PAD_PS5_H
 #define PW_PAD_PS5_H
 #include "../src/pw_pad.h"
+#include <stddef.h>
 #include <stdint.h>
 
 enum { PW_PAD_PS5_BATCH=64,PW_PAD_PS5_USERS=4,PW_PAD_PLAYERS=PW_PAD_PS5_USERS-1 };
@@ -90,6 +91,12 @@ int pw_pad_ps5_platform_ops(PwPadPs5Ops *);
 /* The title id the console runs this process as, for SteamController-PS5's raw feed (pw_sc_feed.h). Until it is set
  * the feed stays off. */
 void pw_pad_ps5_set_feed_title(const char *title);
+/* 1 when the last read of the foreground user's pad came from the raw feed, with its frame. */
+struct PwScFeedFrame;
+int pw_pad_ps5_feed_frame(struct PwScFeedFrame *frame);
+/* Every feed frame since the last call, oldest first (pw_sc_feed_take), and the feed's counters. */
+size_t pw_pad_ps5_feed_take(struct PwScFeedFrame *frames,size_t max);
+void pw_pad_ps5_feed_stats(uint64_t *connects,uint64_t *frames,uint64_t *resyncs,uint64_t *drops);
 int pw_pad_ps5_open(PwPadPs5 *,const PwPadPs5Ops *,const PwPadKeyMap *,size_t);
 /* The pad of a signed-in user other than first's, for a second local
  * player: the first such user after `after` in the sign-in list, going

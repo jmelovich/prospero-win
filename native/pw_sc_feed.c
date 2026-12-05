@@ -66,6 +66,7 @@ static void drop(PwScFeed *f, int64_t now_ms)
     f->greeted = 0;
     f->used = 0;
     f->have_frame = 0;
+    f->queued = 0;
     f->next_connect_ms = now_ms + PW_SC_FEED_RETRY_MS;
 }
 
@@ -131,6 +132,11 @@ static int drain(PwScFeed *f, int64_t now_ms)
             if (pw_sc_feed_decode(f->buf + at, &frame) != 0) { at++; f->resyncs++; continue; }
             f->frame = frame;
             f->have_frame = 1;
+            if (f->queued == sizeof(f->queue) / sizeof(f->queue[0])) {
+                memmove(f->queue, f->queue + 1, (f->queued - 1) * sizeof(f->queue[0]));
+                f->queued--;
+            }
+            f->queue[f->queued++] = frame;
             f->frame_ms = now_ms;
             f->frames++;
             at += PW_SC_FEED_FRAME;
@@ -174,8 +180,8 @@ void pw_sc_feed_close(PwScFeed *f)
 
 static uint8_t axis(int16_t v, int flip)
 {
-    int u = ((int)v + 32768) >> 8;
-    return (uint8_t)(flip ? 255 - u : u);
+    int u = ((flip ? -(int)v : (int)v) + 32768) >> 8;   /* centre stays 128 */
+    return (uint8_t)(u > 255 ? 255 : u);
 }
 static uint8_t trigger(int16_t v) { return (uint8_t)(v <= 0 ? 0 : v >= 32767 ? 255 : v >> 7); }
 
@@ -210,4 +216,12 @@ void pw_sc_feed_to_pad(const PwScFeedFrame *fr, PwPadPs5Data *o)
         o->touch_data.touch[0].x = (uint16_t)((((int)fr->rpad_x + 32768) * 1919) / 65535);
         o->touch_data.touch[0].y = (uint16_t)(((32767 - (int)fr->rpad_y) * 1069) / 65535);
     }
+}
+
+size_t pw_sc_feed_take(PwScFeed *f, PwScFeedFrame *out, size_t max)
+{
+    size_t n = f->queued < max ? f->queued : max;
+    memcpy(out, f->queue + (f->queued - n), n * sizeof(*out));
+    f->queued = 0;
+    return n;
 }

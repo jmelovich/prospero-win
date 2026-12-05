@@ -32,7 +32,7 @@ static int platform_user_terminate(void){return sceUserServiceTerminate();}
 static int platform_pad_init(void){return scePadInit();}
 /* SteamController-PS5's raw feed (pw_sc_feed.h) stands in for the foreground user's pad, the one the payload
  * bridges its virtual DualSense to, while the payload says the title owns the controller. */
-static PwScFeed feed;static int feed_ready;static int32_t feed_handle=-1;
+static PwScFeed feed;static int feed_ready,feed_active;static int32_t feed_handle=-1;
 static char feed_title[16];
 static int platform_system_ui_overlaid(void);
 static int platform_pad_open(int32_t u,int32_t t,int32_t i,const void *p)
@@ -50,7 +50,8 @@ static int platform_pad_read(int32_t h,PwPadPs5Data *s,int32_t n)
     struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
     const int64_t now=(int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
     /* A system menu over the title has the controller: the payload hears it as focus lost. */
-    if(!pw_sc_feed_poll(&feed,platform_system_ui_overlaid()==0,now))return rc;
+    feed_active=pw_sc_feed_poll(&feed,platform_system_ui_overlaid()==0,now);
+    if(!feed_active)return rc;
     /* Newest sample's generation and time, the feed's controls. */
     if(rc>1)s[0]=s[rc-1];
     else if(rc==0){memset(&s[0],0,sizeof(s[0]));s[0].timestamp=(uint64_t)ts.tv_sec*1000000u+(uint64_t)ts.tv_nsec/1000u;}
@@ -59,7 +60,7 @@ static int platform_pad_read(int32_t h,PwPadPs5Data *s,int32_t n)
 }
 static int platform_pad_close(int32_t h)
 {
-    if(h==feed_handle){feed_handle=-1;if(feed_ready)pw_sc_feed_close(&feed);feed_ready=0;}
+    if(h==feed_handle){feed_handle=-1;if(feed_ready)pw_sc_feed_close(&feed);feed_ready=0;feed_active=0;}
     return scePadClose(h);
 }
 static int platform_pad_set_vibration(int32_t h,const uint8_t m[2]){return scePadSetVibration(h,m);}
@@ -74,6 +75,35 @@ static int platform_system_ui_overlaid(void)
     return status[4]!=0;
 }
 #endif
+
+int pw_pad_ps5_feed_frame(PwScFeedFrame *frame)
+{
+#ifndef PW_PAD_PS5_HOST_TEST
+    if(!feed_active)return 0;
+    if(frame)*frame=feed.frame;
+    return 1;
+#else
+    (void)frame;return 0;
+#endif
+}
+
+size_t pw_pad_ps5_feed_take(PwScFeedFrame *frames,size_t max)
+{
+#ifndef PW_PAD_PS5_HOST_TEST
+    return feed_ready ? pw_sc_feed_take(&feed,frames,max) : 0;
+#else
+    (void)frames;(void)max;return 0;
+#endif
+}
+
+void pw_pad_ps5_feed_stats(uint64_t *connects,uint64_t *frames,uint64_t *resyncs,uint64_t *drops)
+{
+#ifndef PW_PAD_PS5_HOST_TEST
+    *connects=feed.connects;*frames=feed.frames;*resyncs=feed.resyncs;*drops=feed.drops;
+#else
+    *connects=*frames=*resyncs=*drops=0;
+#endif
+}
 
 void pw_pad_ps5_set_feed_title(const char *title)
 {

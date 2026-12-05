@@ -19,6 +19,8 @@
 #include "../src/pw_present.h"
 #include "../src/pw_game_profile.h"
 #include "../src/pw_input_map.h"
+#include "../src/pw_sc_input.h"
+#include "pw_sc_feed.h"
 #include "../src/pw_script_input.h"
 #include "../wine/ps5/pw_wine_sink.h"
 #include "pw_pad_ps5.h"
@@ -141,6 +143,11 @@ size_t pw_wine_input_map(PwInputMapState *state, const PwGameInput *input, const
  * what stays away from the game until let go, NULL for nothing. */
 size_t pw_wine_input_map_release(PwInputMapState *state, const PwGameInput *input, const PwPadPs5 *pad,
                                  PwWineInput *out, size_t max);
+/* Steam Input for a Steam Controller on SteamController-PS5's raw feed (pw_sc_input.h): the frame turned into the
+ * game's controller (mapped, from seen as pw_wine_input_map makes it) and the events. */
+size_t pw_wine_sc_input(PwScInput *state, const PwScConfig *config, const PwScFeedFrame *frames, size_t count,
+                        const PwPadPs5 *seen, PwPadPs5 *mapped, PwWineInput *out, size_t max);
+size_t pw_wine_sc_input_release(PwScInput *state, PwWineInput *out, size_t max);
 
 /* Releases Wine's input queue refused, to post again before anything else:
  * a key or mouse button let go that never reaches Wine stays down there. */

@@ -422,6 +422,93 @@ static uint64_t now_ns(void)
     return (uint64_t)value.tv_sec * 1000000000u + (uint64_t)value.tv_nsec;
 }
 
+/* Steam Input layouts for a Steam Controller on SteamController-PS5's raw feed (src/pw_sc_input.h):
+ * /data/scinput/<title>.vdf, else /data/scinput/default.vdf, else the built-in gamepad layout. A changed file
+ * is read again within a second, so the overlay's saves take effect at once. */
+static PwScConfig sc_config;
+static PwScInput sc_state;
+static int sc_loaded;
+static time_t sc_mtime;
+static char sc_source[128];
+static uint64_t sc_checked_ns;
+
+static int sc_read_file(const char *path, time_t *mtime)
+{
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > (1 << 20)) return -1;
+    if (sc_loaded && !strcmp(path, sc_source) && st.st_mtime == sc_mtime) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    char *text = malloc((size_t)st.st_size + 1);
+    size_t got = text ? fread(text, 1, (size_t)st.st_size, f) : 0;
+    fclose(f);
+    if (!text || got != (size_t)st.st_size) { free(text); return -1; }
+    char error[96] = "";
+    static PwScConfig loaded;
+    int rc = pw_sc_config_load(&loaded, text, got, error, sizeof(error));
+    free(text);
+    if (rc != 0) {
+        PS5LOG_LOG("PW_WINE64 steam_input layout=%s refused: %s", path, error);
+        return -1;
+    }
+    sc_config = loaded;
+    snprintf(sc_source, sizeof(sc_source), "%s", path);
+    *mtime = st.st_mtime;
+    PS5LOG_LOG("PW_WINE64 steam_input layout=%s groups=%u presets=%u", path, sc_config.groups, sc_config.presets);
+    return 1;
+}
+
+/* /data/scinput/stats.txt every two seconds while Steam Input runs: how the feed and the title's ticks line up. */
+static void sc_stats_tick(size_t frames, size_t events)
+{
+    static uint64_t window_ns, ticks, frame_total, event_total, empty_ticks, max_batch, switches_seen;
+    uint64_t now = now_ns();
+    if (!window_ns) window_ns = now;
+    ticks++;
+    frame_total += frames;
+    event_total += events;
+    if (!frames) empty_ticks++;
+    if (frames > max_batch) max_batch = frames;
+    if (now - window_ns < 2000000000ull) return;
+    uint64_t connects, received, resyncs, drops;
+    pw_pad_ps5_feed_stats(&connects, &received, &resyncs, &drops);
+    FILE *f = fopen("/data/scinput/stats.txt", "a");
+    if (f) {
+        fprintf(f, "t=%.1f ticks/s=%.1f frames/s=%.1f empty_ticks=%llu max_batch=%llu events=%llu connects=%llu "
+                   "resyncs=%llu drops=%llu layout=%s\n",
+                now / 1e9, ticks * 1e9 / (double)(now - window_ns), frame_total * 1e9 / (double)(now - window_ns),
+                (unsigned long long)empty_ticks, (unsigned long long)max_batch, (unsigned long long)event_total,
+                (unsigned long long)connects, (unsigned long long)resyncs, (unsigned long long)drops, sc_source);
+        fclose(f);
+    }
+    window_ns = now;
+    ticks = frame_total = event_total = empty_ticks = max_batch = 0;
+    (void)switches_seen;
+}
+
+/* 1 when the layout changed (what the old one held must be let go). */
+static int sc_config_refresh(const char *title, uint64_t now)
+{
+    if (sc_loaded && now - sc_checked_ns < 1000000000ull) return 0;
+    sc_checked_ns = now;
+    char path[96];
+    time_t mtime = 0;
+    snprintf(path, sizeof(path), "/data/scinput/%s.vdf", title);
+    int rc = sc_read_file(path, &mtime);
+    if (rc < 0) rc = sc_read_file("/data/scinput/default.vdf", &mtime);
+    if (rc < 0 && strcmp(sc_source, "built-in")) {
+        const char *vdf = pw_sc_config_default_vdf();
+        char error[96] = "";
+        if (pw_sc_config_load(&sc_config, vdf, strlen(vdf), error, sizeof(error)) == 0) {
+            snprintf(sc_source, sizeof(sc_source), "built-in");
+            PS5LOG_LOG("PW_WINE64 steam_input layout=built-in");
+            rc = 1;
+        }
+    }
+    if (rc == 1) { sc_mtime = mtime; sc_loaded = 1; return 1; }
+    return 0;
+}
+
 /* One pad's rumble for this tick. */
 static int rumble_drive(PwPadPs5 *pad, PwRumbleHold *hold, uint32_t percent, int changed, uint32_t left, uint32_t right,
                         uint32_t peak_left, uint32_t peak_right, int *sent)
@@ -3106,6 +3193,29 @@ int main(int argc, char **argv)
         }
 #endif
         int pad_read = pad_status == PW_OK && post_input && pw_pad_ps5_read(&pad) == PW_OK;
+        /* A Steam Controller the payload hands to the title: Steam Input runs instead of the profile's map. */
+        static int sc_was_on;
+        PwScFeedFrame sc_frame;
+        const int sc_on = pad_read && pw_pad_ps5_feed_frame(&sc_frame);
+        if (sc_on && sc_config_refresh(title_id, now_ns()) && sc_was_on) {
+            size_t count = pw_wine_sc_input_release(&sc_state, map_events, PW_INPUT_MAP_EVENT_MAX), dropped = 0;
+            if (post_input) posted += pw_wine_post_inputs(&input_backlog, map_events, count, post_input, &dropped);
+            refused += dropped;
+        }
+        if (sc_was_on && !sc_on) {
+            size_t count = pw_wine_sc_input_release(&sc_state, map_events, PW_INPUT_MAP_EVENT_MAX), dropped = 0;
+            if (post_input) posted += pw_wine_post_inputs(&input_backlog, map_events, count, post_input, &dropped);
+            refused += dropped;
+        }
+        if (sc_on && !sc_was_on) pw_sc_input_init(&sc_state);
+        if (sc_on != sc_was_on) {
+            static unsigned sc_switches;
+            PS5LOG_LOG("PW_WINE64 steam_input %s switches=%u layout=%s", sc_on ? "on" : "off", ++sc_switches,
+                       sc_source[0] ? sc_source : "none");
+            FILE *f = fopen("/data/scinput/stats.txt", "a");
+            if (f) { fprintf(f, "t=%.1f steam_input %s switch=%u\n", now_ns() / 1e9, sc_on ? "on" : "off", sc_switches); fclose(f); }
+        }
+        sc_was_on = sc_on;
         /* The [helper]'s program while the game runs: its messages, and a
          * question L3+R3 answers when the title has the pad. */
         const int helper_session = __atomic_load_n(&helper_state.session, __ATOMIC_ACQUIRE);
@@ -3274,7 +3384,19 @@ int main(int argc, char **argv)
          * keyboard has the pad the map does not run, so what it keeps from
          * the game stays kept, and the controller is idle. */
         map_count = 0;
-        if (pad_read && game_input.map.on && others_idle) {
+        if (sc_on && others_idle) {
+            size_t count = pw_wine_sc_input_release(&sc_state, map_events, PW_INPUT_MAP_EVENT_MAX), dropped = 0;
+            if (post_input) posted += pw_wine_post_inputs(&input_backlog, map_events, count, post_input, &dropped);
+            refused += dropped;
+            map_pad = *seen;
+            map_pad.core.previous_buttons = map_pad.core.pressed_edges = map_pad.core.released_edges = 0;
+        } else if (sc_on) {
+            static PwScFeedFrame sc_frames[64];
+            size_t frames = pw_pad_ps5_feed_take(sc_frames, 64);
+            map_count = pw_wine_sc_input(&sc_state, &sc_config, sc_frames, frames, seen, &map_pad,
+                                         map_events, PW_INPUT_MAP_EVENT_MAX);
+            sc_stats_tick(frames, map_count);
+        } else if (pad_read && game_input.map.on && others_idle) {
             map_pad = *seen;
             map_pad.core.previous_buttons = map_pad.core.pressed_edges = map_pad.core.released_edges = 0;
         } else if (pad_read && game_input.map.on) {
@@ -3289,7 +3411,7 @@ int main(int argc, char **argv)
             PwWinePadExtra extra_state;
             PwPadPs5 unbound;   /* without the buttons that send keys or mouse buttons */
 
-            if (pad_read && game_input.map.on) unbound = map_pad;
+            if (pad_read && (game_input.map.on || sc_on)) unbound = map_pad;
             else if (pad_read) pw_wine_pad_unbound(seen, &game_input, &unbound);
             int connected = set_pad_extra ?
                             pw_wine_game_pad_playstation(pad_read ? &unbound : NULL, &state, &extra_state) :
@@ -3391,18 +3513,19 @@ int main(int argc, char **argv)
         }
         /* The map's events, after any release Wine refused before; the
          * backlog is tried every tick, under any preset. */
-        if (post_input && ((pad_read && game_input.map.on) || input_backlog.count)) {
+        if (post_input && ((pad_read && (game_input.map.on || sc_on)) || input_backlog.count)) {
             size_t dropped = 0;
-            posted += pw_wine_post_inputs(&input_backlog, map_events, pad_read && game_input.map.on ? map_count : 0,
+            posted += pw_wine_post_inputs(&input_backlog, map_events,
+                                          pad_read && (game_input.map.on || sc_on) ? map_count : 0,
                                           post_input, &dropped);
             refused += dropped;
         }
         if (pad_read) {
-            size_t count = game_input.map.on ? 0 :
+            size_t count = game_input.map.on || sc_on ? 0 :
                            pw_wine_game_inputs(&game_input, seen->core.pressed_edges,
                                                seen->core.released_edges, events,
                                                sizeof(events) / sizeof(events[0]) - 1);
-            if (!game_input.map.on && game_input.mouse != PW_GAME_STICK_NONE) {
+            if (!game_input.map.on && !sc_on && game_input.mouse != PW_GAME_STICK_NONE) {
                 const PwPadPs5Stick *stick = game_input.mouse == PW_GAME_STICK_LEFT ?
                                              &seen->left_stick : &seen->right_stick;
                 count += (size_t)pw_wine_pointer_step(&pointer, stick->x, stick->y,

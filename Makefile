@@ -104,7 +104,7 @@ $(eval $(call test_rule,test_pw_wine_library,tests/test_pw_wine_library.c native
 $(eval $(call test_rule,test_pw_hid,tests/test_pw_hid.c src/pw_hid.c,))
 $(eval $(call test_rule,test_pw_spinner,tests/test_pw_spinner.c src/pw_spinner.c,))
 $(eval $(call test_rule,test_pw_hid_ps5,tests/test_pw_hid_ps5.c native/pw_hid_ps5.c src/pw_hid.c,-DPW_HID_PS5_HOST_TEST))
-$(eval $(call test_rule,test_pw_wine_display,tests/test_pw_wine_display.c native/pw_wine_display.c src/pw_input_map.c src/pw_game_profile.c src/pw_steam_view.c src/pw_app_profile.c src/pw_script_input.c,-pthread))
+$(eval $(call test_rule,test_pw_wine_display,tests/test_pw_wine_display.c native/pw_wine_display.c src/pw_input_map.c src/pw_game_profile.c src/pw_steam_view.c src/pw_app_profile.c src/pw_script_input.c src/pw_sc_input.c src/pw_vdf.c,-pthread -lm))
 $(eval $(call test_rule,test_pw_wine_dl,tests/test_pw_wine_dl.c wine/ps5/pw_wine_dl.c wine/ps5/pw_wine_prx.c,-pthread))
 # The modules and the test are linked with --wrap for every __wrap_ name
 # the virtual working directory defines; the test turns fortify off, since
@@ -125,7 +125,7 @@ $(eval $(call test_rule,test_pw_launcher_render,tests/test_pw_launcher_render.c 
 $(eval $(call test_rule,test_pw_pad,tests/test_pw_pad.c src/pw_pad.c,))
 $(eval $(call test_rule,test_pw_game_menu,tests/test_pw_game_menu.c src/pw_game_menu.c,))
 $(eval $(call test_rule,test_pw_input_switch,tests/test_pw_input_switch.c src/pw_input_switch.c,))
-$(eval $(call test_rule,test_pw_input_map,tests/test_pw_input_map.c src/pw_input_map.c src/pw_osk.c src/pw_game_profile.c src/pw_steam_view.c src/pw_app_profile.c native/pw_wine_display.c src/pw_script_input.c,-pthread))
+$(eval $(call test_rule,test_pw_input_map,tests/test_pw_input_map.c src/pw_input_map.c src/pw_osk.c src/pw_game_profile.c src/pw_steam_view.c src/pw_app_profile.c native/pw_wine_display.c src/pw_script_input.c src/pw_sc_input.c src/pw_vdf.c,-pthread -lm))
 $(eval $(call test_rule,test_pw_invite_prompt,tests/test_pw_invite_prompt.c src/pw_invite_prompt.c src/pw_game_menu.c,))
 $(eval $(call test_rule,test_pw_helper_notify,tests/test_pw_helper_notify.c src/pw_helper_notify.c,))
 $(eval $(call test_rule,test_pw_helper_channel,tests/test_pw_helper_channel.c src/pw_helper_channel.c,))
@@ -162,6 +162,7 @@ $(eval $(call test_rule,test_pw_audio_endpoints,tests/test_pw_audio_endpoints.c 
 $(eval $(call test_rule,test_pw_agc_submit_lifecycle,tests/test_pw_agc_submit_lifecycle.c native/pw_agc_submit_lifecycle.c,))
 $(eval $(call test_rule,test_pw_videoout_layout,tests/test_pw_videoout_layout.c,))
 $(eval $(call test_rule,test_pw_videoout_tile,tests/test_pw_videoout_tile.c src/pw_present.c,))
+$(eval $(call test_rule,test_pw_sc_input,tests/test_pw_sc_input.c src/pw_sc_input.c src/pw_vdf.c,-lm))
 $(eval $(call test_rule,test_pw_sc_feed,tests/test_pw_sc_feed.c native/pw_sc_feed.c,-DPW_SC_FEED_HOST_TEST))
 $(eval $(call test_rule,test_pw_rumble,tests/test_pw_rumble.c native/pw_rumble.c,))
 $(eval $(call test_rule,test_pw_pad_ps5,tests/test_pw_pad_ps5.c native/pw_pad_ps5.c src/pw_pad.c,-DPW_PAD_PS5_HOST_TEST))
@@ -198,7 +199,7 @@ TESTS := test_pw_title_id test_pw_title_sandbox test_pw_publication_sha256 test_
 	test_pw_guest_fp test_pw_vm test_pw_x86_block test_pw_x86_flat test_pw_x86_cache test_pw_x86_code_pages test_pw_wow_smc_pages test_pw_wow_thread_budget test_pw_wow_tsc_clock test_pw_wow_call_top \
 	test_pw_x86_engine test_pw_x86_chaining test_pw_x86_residency test_pw_x86_global_residency test_pw_x86_reencode test_pw_x86_smc test_pw_x86_fault_markers test_pw_x86_lazyflags \
 	test_pw_guest_call test_pw_x87 test_pw_x87_native test_pw_audio_ps5 test_pw_audio_in_ps5 test_pw_audio_mix test_pw_audio_route test_pw_audio_capture test_pw_audio_endpoints test_pw_agc_submit_lifecycle \
-	test_pw_videoout_layout test_pw_videoout_tile test_pw_pad_ps5 test_pw_sc_feed test_pw_rumble test_pw_pad_players test_pw_data_mount \
+	test_pw_videoout_layout test_pw_videoout_tile test_pw_pad_ps5 test_pw_sc_feed test_pw_sc_input test_pw_rumble test_pw_pad_players test_pw_data_mount \
 	test_pw_data_mount_native test_pw_lapy_elevation test_pw_file_limits \
 	test_vk_present_interval test_vk_radv_profile test_pw_hud
 

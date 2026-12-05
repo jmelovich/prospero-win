@@ -364,3 +364,71 @@ size_t pw_wine_post_inputs(PwWineBacklog *backlog, const PwWineInput *events, si
     if (refused) *refused = dropped;
     return posted;
 }
+
+static void sc_state_of(const PwScFeedFrame *frame, PwScState *sc)
+{
+    memset(sc, 0, sizeof(*sc));
+    sc->controls = frame->controls;
+    sc->lt = frame->lt;
+    sc->rt = frame->rt;
+    sc->lx = frame->lx;
+    sc->ly = frame->ly;
+    sc->rx = frame->rx;
+    sc->ry = frame->ry;
+    sc->lpad_x = frame->lpad_x;
+    sc->lpad_y = frame->lpad_y;
+    sc->rpad_x = frame->rpad_x;
+    sc->rpad_y = frame->rpad_y;
+    sc->touch = (uint8_t)(frame->touch & 0x03);
+    memcpy(sc->gyro, frame->gyro, sizeof(sc->gyro));
+}
+
+size_t pw_wine_sc_input(PwScInput *state, const PwScConfig *config, const PwScFeedFrame *frames, size_t count,
+                        const PwPadPs5 *seen, PwPadPs5 *mapped, PwWineInput *out, size_t max)
+{
+    static PwScPad pad = {0, 128, 128, 128, 128, 0, 0};
+    static uint32_t last_t_ms;
+    static int have_t;
+    PwInputMapEvent events[256];
+    size_t written = 0;
+
+    uint32_t buttons_seen = 0;
+    if (!state || !config || !seen || !mapped || !out) return 0;
+    /* Every frame in order, each over the time since the one before it: nothing between two ticks is lost. */
+    for (size_t f = 0; f < count; f++) {
+        PwScState sc;
+        uint32_t tick_us = have_t ? (frames[f].t_ms - last_t_ms) * 1000u : 4000u;
+        if (tick_us > 50000u) tick_us = 50000u;
+        last_t_ms = frames[f].t_ms;
+        have_t = 1;
+        sc_state_of(&frames[f], &sc);
+        size_t room = max - written < 256 ? max - written : 256;
+        size_t n = pw_sc_input_tick(state, config, &sc, tick_us, &pad, events, room);
+        written += map_events(events, n, out + written);
+        buttons_seen |= pad.buttons;
+        if (written >= max) break;
+    }
+    /* The controller is read once a tick: a button down at any time in it shows, so a quick tap is not lost. */
+    if (!count) buttons_seen = pad.buttons;
+    *mapped = *seen;
+    mapped->core.previous_buttons = buttons_seen;
+    mapped->core.pressed_edges = mapped->core.released_edges = 0;
+    mapped->touch_left = 1;
+    mapped->left_stick.x = pad.lx;
+    mapped->left_stick.y = pad.ly;
+    mapped->right_stick.x = pad.rx;
+    mapped->right_stick.y = pad.ry;
+    mapped->l2 = pad.l2;
+    mapped->r2 = pad.r2;
+    mapped->pull_count = 0;
+    mapped->finger_down = 0;
+    mapped->touch_held = 0;
+    return written;
+}
+
+size_t pw_wine_sc_input_release(PwScInput *state, PwWineInput *out, size_t max)
+{
+    PwInputMapEvent events[256];
+    if (!state || !out) return 0;
+    return map_events(events, pw_sc_input_release(state, events, max < 256 ? max : 256), out);
+}
