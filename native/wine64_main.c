@@ -2196,6 +2196,7 @@ int main(int argc, char **argv)
     uint64_t close_requested = 0, combo_ticks = 0, started = now_ns();
     char title_error[192];
     int title_from_kernel = pw_title_id_resolve(kernel_title_id, PW_TITLE_ID, title_id);
+    pw_pad_ps5_set_feed_title(title_id);
 
     if (title_from_kernel < 0) return 1;
     snprintf(sandbox_app0, sizeof(sandbox_app0), "/mnt/sandbox/%s_000/app0", title_id);

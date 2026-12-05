@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #define _POSIX_C_SOURCE 200809L    /* clock_gettime */
 #include "pw_pad_ps5.h"
+#include "pw_sc_feed.h"
+#include <stdio.h>
 #include <limits.h>
 #include <stddef.h>
 #include <string.h>
@@ -28,11 +30,38 @@ static int platform_user_initialize(const void *p){return sceUserServiceInitiali
 static int platform_foreground_user(int32_t *u){return sceUserServiceGetForegroundUser(u);}
 static int platform_user_terminate(void){return sceUserServiceTerminate();}
 static int platform_pad_init(void){return scePadInit();}
+/* SteamController-PS5's raw feed (pw_sc_feed.h) stands in for the foreground user's pad, the one the payload
+ * bridges its virtual DualSense to, while the payload says the title owns the controller. */
+static PwScFeed feed;static int feed_ready;static int32_t feed_handle=-1;
+static char feed_title[16];
+static int platform_system_ui_overlaid(void);
 static int platform_pad_open(int32_t u,int32_t t,int32_t i,const void *p)
-{return scePadOpen(u,t,i,p);}
+{
+    int h=scePadOpen(u,t,i,p);int32_t fg=-1;
+    if(h>=0 && sceUserServiceGetForegroundUser(&fg)==0 && fg==u)feed_handle=h;
+    return h;
+}
 static int platform_pad_read(int32_t h,PwPadPs5Data *s,int32_t n)
-{return scePadRead(h,s,n);}
-static int platform_pad_close(int32_t h){return scePadClose(h);}
+{
+    int rc=scePadRead(h,s,n);
+    if(h!=feed_handle || n<1 || rc<0 || !feed_title[0])return rc;
+    if(!feed_ready){PwScFeedOps ops;if(pw_sc_feed_platform_ops(&ops)!=0)return rc;
+        pw_sc_feed_init(&feed,&ops,feed_title);feed_ready=1;}
+    struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
+    const int64_t now=(int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
+    /* A system menu over the title has the controller: the payload hears it as focus lost. */
+    if(!pw_sc_feed_poll(&feed,platform_system_ui_overlaid()==0,now))return rc;
+    /* Newest sample's generation and time, the feed's controls. */
+    if(rc>1)s[0]=s[rc-1];
+    else if(rc==0){memset(&s[0],0,sizeof(s[0]));s[0].timestamp=(uint64_t)ts.tv_sec*1000000u+(uint64_t)ts.tv_nsec/1000u;}
+    pw_sc_feed_to_pad(&feed.frame,&s[0]);
+    return 1;
+}
+static int platform_pad_close(int32_t h)
+{
+    if(h==feed_handle){feed_handle=-1;if(feed_ready)pw_sc_feed_close(&feed);feed_ready=0;}
+    return scePadClose(h);
+}
 static int platform_pad_set_vibration(int32_t h,const uint8_t m[2]){return scePadSetVibration(h,m);}
 static int platform_login_users(int32_t ids[PW_PAD_PS5_USERS])
 {return sceUserServiceGetLoginUserIdList(ids);}
@@ -45,6 +74,15 @@ static int platform_system_ui_overlaid(void)
     return status[4]!=0;
 }
 #endif
+
+void pw_pad_ps5_set_feed_title(const char *title)
+{
+#ifndef PW_PAD_PS5_HOST_TEST
+    snprintf(feed_title,sizeof(feed_title),"%s",title?title:"");
+#else
+    (void)title;
+#endif
+}
 
 int pw_pad_ps5_platform_ops(PwPadPs5Ops *ops)
 {
