@@ -87,6 +87,9 @@ typedef struct PwPadPs5 {
 } PwPadPs5;
 
 int pw_pad_ps5_platform_ops(PwPadPs5Ops *);
+/* The title id the console runs this process as, for SteamController-PS5's raw feed (pw_sc_feed.h). Until it is set
+ * the feed stays off. */
+void pw_pad_ps5_set_feed_title(const char *title);
 int pw_pad_ps5_open(PwPadPs5 *,const PwPadPs5Ops *,const PwPadKeyMap *,size_t);
 /* The pad of a signed-in user other than first's, for a second local
  * player: the first such user after `after` in the sign-in list, going
