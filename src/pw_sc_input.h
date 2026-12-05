@@ -141,6 +141,13 @@ const char *pw_sc_source_name(int source);
 int pw_sc_source_from_name(const char *name);
 
 /* ── editing, for the overlay (src/pw_sc_overlay.c) ── */
+/* A group's inputs, as Steam names them (button_A, dpad_north, click, button_back_left...). */
+enum {
+    PW_SCI_IN_A, PW_SCI_IN_B, PW_SCI_IN_X, PW_SCI_IN_Y, PW_SCI_IN_NORTH, PW_SCI_IN_SOUTH, PW_SCI_IN_EAST,
+    PW_SCI_IN_WEST, PW_SCI_IN_CLICK, PW_SCI_IN_CW, PW_SCI_IN_CCW, PW_SCI_IN_ESCAPE, PW_SCI_IN_MENU,
+    PW_SCI_IN_LBUMPER, PW_SCI_IN_RBUMPER, PW_SCI_IN_BACK_L, PW_SCI_IN_BACK_R, PW_SCI_IN_BACK_L_UP,
+    PW_SCI_IN_BACK_R_UP, PW_SCI_IN_COUNT
+};
 enum { PW_SCI_MODE_NONE = 0, PW_SCI_MODES = 13 };
 const char *pw_sc_source_label(int source);       /* "Right Trackpad" */
 const char *pw_sc_mode_label(int mode);           /* "Mouse", "Joystick", ... */

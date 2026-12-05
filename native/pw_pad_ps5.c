@@ -35,6 +35,22 @@ static int platform_pad_init(void){return scePadInit();}
 static PwScFeed feed;static int feed_ready,feed_active;static int32_t feed_handle=-1;
 static char feed_title[16];
 static int platform_system_ui_overlaid(void);
+/* The title has the screen: no system menu over it (SceSystemServiceStatus.isSystemUiOverlaid, byte 4) and not
+ * running behind the home screen (isInBackgroundExecution, byte 5). A change is noted in /data/scinput/stats.txt. */
+static int platform_title_focused(void)
+{
+    uint8_t status[256];memset(status,0,sizeof(status));
+    if(sceSystemServiceGetStatus(status)!=0)return 0;
+    static int last=-1;
+    const int now=status[4] | status[5]<<1;
+    if(now!=last){
+        last=now;
+        FILE *f=fopen("/data/scinput/stats.txt","a");
+        if(f){fprintf(f,"focus overlaid=%u background=%u bytes=%02x %02x %02x %02x %02x %02x\n",status[4],status[5],
+                      status[4],status[5],status[6],status[7],status[8],status[9]);fclose(f);}
+    }
+    return !status[4] && !status[5];
+}
 static int platform_pad_open(int32_t u,int32_t t,int32_t i,const void *p)
 {
     int h=scePadOpen(u,t,i,p);int32_t fg=-1;
@@ -50,7 +66,7 @@ static int platform_pad_read(int32_t h,PwPadPs5Data *s,int32_t n)
     struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
     const int64_t now=(int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
     /* A system menu over the title has the controller: the payload hears it as focus lost. */
-    feed_active=pw_sc_feed_poll(&feed,platform_system_ui_overlaid()==0,now);
+    feed_active=pw_sc_feed_poll(&feed,platform_title_focused(),now);
     if(!feed_active)return rc;
     /* Newest sample's generation and time, the feed's controls. */
     if(rc>1)s[0]=s[rc-1];

@@ -50,6 +50,9 @@ static const char *const input_names[IN_COUNT] = {
     "right_bumper", "button_back_left", "button_back_right", "button_back_left_upper", "button_back_right_upper",
 };
 
+_Static_assert((int)IN_COUNT == (int)PW_SCI_IN_COUNT && (int)IN_BACK_R_UP == (int)PW_SCI_IN_BACK_R_UP,
+               "input numbering");
+
 enum { ACT_FULL, ACT_START, ACT_RELEASE, ACT_LONG, ACT_DOUBLE, ACT_SOFT, ACT_COUNT };
 static const char *const activator_names[ACT_COUNT] = {
     "Full_Press", "Start_Press", "Release_Press", "Long_Press", "Double_Press", "Soft_Press",
@@ -749,7 +752,7 @@ static const char *const source_labels[PW_SCI_SOURCES] = {
     "Left Trigger", "Right Trigger", "Bumpers, Menu and Grips", "Gyro",
 };
 static const char *const mode_labels[MODE_COUNT] = {
-    "None", "Buttons", "Directional Pad", "Joystick", "Joystick Mouse", "Mouse", "Mouse-like Joystick",
+    "None", "Buttons", "Directional Pad", "Joystick", "Joystick Camera", "Mouse", "Mouse-like Joystick",
     "Trigger", "Scroll Wheel", "Single Button", "Switches", "Flick Stick", "Joystick Mouse",
 };
 

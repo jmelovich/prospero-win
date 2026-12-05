@@ -514,6 +514,53 @@ static int sc_config_refresh(const char *title, uint64_t now)
  * (wine/ps5/pw_framegen.cpp, pw_sc_overlay_show). */
 static PwScOverlay sc_overlay;
 static uint32_t sc_overlay_pixels[PW_SC_OVERLAY_W * PW_SC_OVERLAY_H];
+static PwScArt sc_art;
+static PwScConfig sc_preview;
+static uint64_t sc_preview_id;
+static int sc_preview_ok;
+
+/* The controller's pictures, from /data/scinput/assets (steam-front and steam-back: "SCA1", width, height and RGBA;
+ * "id x y" anchors). Without them the overlay draws its labels alone. Read once. */
+static void sc_art_load(void)
+{
+    static int loaded;
+    static const char *const names[2] = {"steam-front", "steam-back"};
+    if (loaded) return;
+    loaded = 1;
+    for (int k = 0; k < 2; k++) {
+        char path[96];
+        snprintf(path, sizeof(path), "/data/scinput/assets/%s.rgba", names[k]);
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            char magic[4];
+            uint32_t wh[2];
+            if (fread(magic, 1, 4, f) == 4 && !memcmp(magic, "SCA1", 4) && fread(wh, 4, 2, f) == 2 && wh[0] <= 800 &&
+                wh[1] <= 600) {
+                uint32_t *px = malloc((size_t)wh[0] * wh[1] * 4);
+                if (px && fread(px, 4, (size_t)wh[0] * wh[1], f) == (size_t)wh[0] * wh[1]) {
+                    sc_art.side[k].pixels = px;
+                    sc_art.side[k].w = (int)wh[0];
+                    sc_art.side[k].h = (int)wh[1];
+                } else {
+                    free(px);
+                }
+            }
+            fclose(f);
+        }
+        snprintf(path, sizeof(path), "/data/scinput/assets/%s.txt", names[k]);
+        f = fopen(path, "r");
+        PwScArtSide *side = &sc_art.side[k];
+        while (f && side->spots < PW_SC_ART_SPOTS &&
+               fscanf(f, "%7s %d %d", side->spot[side->spots].id, &side->spot[side->spots].x,
+                      &side->spot[side->spots].y) == 3)
+            side->spots++;
+        if (f) fclose(f);
+    }
+    PS5LOG_LOG("PW_WINE64 steam_input pictures front=%dx%d back=%dx%d", sc_art.side[0].w, sc_art.side[0].h,
+               sc_art.side[1].w, sc_art.side[1].h);
+}
+
+static int sc_load_community(const char *title, uint64_t id, PwScConfig *into);
 static void (*sc_overlay_show)(const uint32_t *, uint32_t, uint32_t);
 static int sc_overlay_looked;
 
@@ -530,7 +577,13 @@ static void sc_overlay_push(const PwPrxDescriptor *ntdll, int shown)
     }
     if (!sc_overlay_show) return;
     if (shown) {
-        pw_sc_overlay_draw(&sc_overlay, &sc_config, sc_overlay_pixels, PW_SC_OVERLAY_W);
+        /* the Preview page's layout, read when it changes */
+        if (sc_overlay.page == PW_SC_PAGE_PREVIEW && sc_overlay.preview_want != sc_preview_id) {
+            sc_preview_id = sc_overlay.preview_want;
+            sc_preview_ok = sc_load_community(title_id, sc_preview_id, &sc_preview) == 0;
+        }
+        pw_sc_overlay_draw(&sc_overlay, &sc_config, sc_preview_ok ? &sc_preview : NULL, &sc_art, sc_overlay_pixels,
+                           PW_SC_OVERLAY_W);
         sc_overlay_show(sc_overlay_pixels, PW_SC_OVERLAY_W, PW_SC_OVERLAY_H);
     } else {
         sc_overlay_show(NULL, 0, 0);
@@ -598,6 +651,11 @@ static void sc_overlay_community(const char *title)
 /* Applies community layout id: loaded as the layout in use, not saved until the player saves. */
 static int sc_overlay_apply_community(const char *title, uint64_t id)
 {
+    return sc_load_community(title, id, &sc_config);
+}
+
+static int sc_load_community(const char *title, uint64_t id, PwScConfig *into)
+{
     char path[128];
     snprintf(path, sizeof(path), "/data/scinput/community/%u/controller_triton/%llu.vdf", sc_steam_app(title),
              (unsigned long long)id);
@@ -612,9 +670,9 @@ static int sc_overlay_apply_community(const char *title, uint64_t id)
         PS5LOG_LOG("PW_WINE64 steam_input community %llu refused: %s", (unsigned long long)id, error);
         return -1;
     }
-    sc_config = loaded;
-    PS5LOG_LOG("PW_WINE64 steam_input community %llu applied groups=%u presets=%u", (unsigned long long)id,
-               sc_config.groups, sc_config.presets);
+    *into = loaded;
+    PS5LOG_LOG("PW_WINE64 steam_input community %llu read groups=%u presets=%u", (unsigned long long)id,
+               loaded.groups, loaded.presets);
     return 0;
 }
 
@@ -3542,7 +3600,9 @@ int main(int argc, char **argv)
                 posted += pw_wine_post_inputs(&input_backlog, map_events, count, post_input, &dropped);
                 refused += dropped;
                 sc_overlay_community(title_id);
+                sc_art_load();
                 pw_sc_overlay_open(&sc_overlay);
+                sc_overlay.art = &sc_art;
             } else if (toggle) {
                 sc_overlay.open = 0;
                 sc_overlay_push(start.descriptor, 0);

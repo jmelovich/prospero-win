@@ -10,6 +10,38 @@ static PwScConfig config;
 static PwScOverlay overlay;
 static uint32_t pixels[PW_SC_OVERLAY_W * PW_SC_OVERLAY_H];
 static const char *dump_dir;
+static PwScArt art;
+static PwScConfig preview;
+
+/* The baked pictures (raw "SCA1" RGBA and "id x y" lines) from a folder, for the screenshots. */
+static void load_art(const char *dir)
+{
+    static const char *names[2] = {"steam-front", "steam-back"};
+    for (int k = 0; k < 2; k++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s.rgba", dir, names[k]);
+        FILE *f = fopen(path, "rb");
+        if (!f) return;
+        char magic[4];
+        uint32_t wh[2];
+        if (fread(magic, 1, 4, f) == 4 && fread(wh, 4, 2, f) == 2 && !memcmp(magic, "SCA1", 4)) {
+            uint32_t *px = malloc((size_t)wh[0] * wh[1] * 4);
+            if (px && fread(px, 4, (size_t)wh[0] * wh[1], f) == (size_t)wh[0] * wh[1]) {
+                art.side[k].pixels = px;
+                art.side[k].w = (int)wh[0];
+                art.side[k].h = (int)wh[1];
+            }
+        }
+        fclose(f);
+        snprintf(path, sizeof(path), "%s/%s.txt", dir, names[k]);
+        f = fopen(path, "r");
+        while (f && art.side[k].spots < PW_SC_ART_SPOTS &&
+               fscanf(f, "%7s %d %d", art.side[k].spot[art.side[k].spots].id, &art.side[k].spot[art.side[k].spots].x,
+                      &art.side[k].spot[art.side[k].spots].y) == 3)
+            art.side[k].spots++;
+        if (f) fclose(f);
+    }
+}
 
 /* Presses and lets go of one control (a PW_SCI_* bit index), or of none for -1. */
 static int press(int bit)
@@ -26,7 +58,7 @@ static int press(int bit)
 static void dump(const char *name)
 {
     if (!dump_dir) return;
-    pw_sc_overlay_draw(&overlay, &config, pixels, PW_SC_OVERLAY_W);
+    pw_sc_overlay_draw(&overlay, &config, &preview, &art, pixels, PW_SC_OVERLAY_W);
     char path[256];
     snprintf(path, sizeof(path), "%s/%s.ppm", dump_dir, name);
     FILE *f = fopen(path, "wb");
@@ -42,12 +74,21 @@ static void dump(const char *name)
 int main(int argc, char **argv)
 {
     dump_dir = argc > 1 ? argv[1] : NULL;
+    if (argc > 2) load_art(argv[2]);
     char error[64];
     const char *vdf = pw_sc_config_default_vdf();
     assert(pw_sc_config_load(&config, vdf, strlen(vdf), error, sizeof(error)) == 0);
     pw_sc_overlay_init(&overlay, "Slay the Spire 2");
     pw_sc_overlay_open(&overlay);
+    overlay.art = &art;
     press(-1);
+    assert(overlay.page == PW_SC_PAGE_VISUAL);
+    dump("0-visual-front");
+    press(PW_SCI_RB);
+    dump("0-visual-back");
+    press(PW_SCI_LB);
+    press(PW_SCI_Y);
+    assert(overlay.page == PW_SC_PAGE_HOME);
     dump("1-home");
     /* down to the Right Trackpad (fourth row) */
     for (int i = 0; i < 3; i++) press(PW_SCI_DDOWN);
@@ -122,7 +163,21 @@ int main(int argc, char **argv)
     press(PW_SCI_DDOWN);
     dump("7-community");
     assert(press(PW_SCI_A) == PW_SC_OVERLAY_COMMUNITY && overlay.community_pick == 3818562641ull);
-    press(PW_SCI_B);
+    /* X previews the highlighted layout on the controller; A applies it */
+    press(PW_SCI_X);
+    assert(overlay.page == PW_SC_PAGE_PREVIEW && overlay.preview_want == 3818562641ull);
+    {
+        const char *vdf2 = pw_sc_config_keyboard_vdf();
+        assert(pw_sc_config_load(&preview, vdf2, strlen(vdf2), error, sizeof(error)) == 0);
+    }
+    dump("8-preview");
+    assert(press(PW_SCI_A) == PW_SC_OVERLAY_COMMUNITY && overlay.community_pick == 3818562641ull);
+    press(PW_SCI_B);           /* preview -> list */
+    press(PW_SCI_B);           /* list -> home */
+    press(PW_SCI_B);           /* home -> controller */
+    assert(overlay.page == PW_SC_PAGE_VISUAL);
+    /* A on the controller's A button opens the Buttons page on its A row */
+    while (overlay.view_side) press(PW_SCI_LB);
     assert(press(PW_SCI_B) == PW_SC_OVERLAY_CLOSE);
     printf("pw_sc_overlay passed\n");
     return 0;
