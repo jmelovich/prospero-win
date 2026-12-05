@@ -148,6 +148,8 @@ size_t pw_wine_input_map_release(PwInputMapState *state, const PwGameInput *inpu
 size_t pw_wine_sc_input(PwScInput *state, const PwScConfig *config, const PwScFeedFrame *frames, size_t count,
                         const PwPadPs5 *seen, PwPadPs5 *mapped, PwWineInput *out, size_t max);
 size_t pw_wine_sc_input_release(PwScInput *state, PwWineInput *out, size_t max);
+/* A feed frame as the engine and the overlay read it. */
+void pw_wine_sc_state(const PwScFeedFrame *frame, PwScState *state);
 
 /* Releases Wine's input queue refused, to post again before anything else:
  * a key or mouse button let go that never reaches Wine stays down there. */

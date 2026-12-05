@@ -95,7 +95,18 @@ struct Chain {
     VkBuffer hud_buffer[kSlots]{};
     VkDeviceMemory hud_memory[kSlots]{};
     uint32_t *hud_pixels[kSlots]{};
+    /* the Steam Input overlay (pw_sc_overlay_show): its image, a mapped buffer a slot, and which picture each holds */
+    Image ovl;
+    VkBuffer ovl_buffer[kSlots]{};
+    VkDeviceMemory ovl_memory[kSlots]{};
+    uint32_t *ovl_pixels[kSlots]{};
+    uint64_t ovl_buffer_gen[kSlots]{}, ovl_image_gen = 0;
+    bool ovl_failed = false;
 };
+
+/* The Steam Input overlay the title shows over the game (native/wine64_main.c): straight RGBA, at most this size,
+ * drawn for a 1080-line screen and scaled with the swapchain's height. */
+constexpr uint32_t kOverlayMaxW = 1600, kOverlayMaxH = 900;
 
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 int factor_setting = -1, hud_setting = -1, counter_setting = -1;
@@ -108,6 +119,11 @@ bool device_loaded = false;
 struct { VkDevice device; VkPhysicalDevice physical; } devices[8];
 struct { VkQueue queue; uint32_t family; } queues[32];
 Chain *chains[kMaxChains];
+/* the overlay as the title last showed it; gen 0 hidden */
+pthread_mutex_t overlay_lock = PTHREAD_MUTEX_INITIALIZER;
+uint32_t *overlay_pixels;
+uint32_t overlay_w, overlay_h;
+uint64_t overlay_gen, overlay_next_gen = 1;
 
 PFN_vkCreateDevice real_CreateDevice;
 PFN_vkGetDeviceQueue real_GetDeviceQueue;
@@ -264,6 +280,52 @@ bool make_hud(Chain *c, VkPhysicalDevice physical)
     return true;
 }
 
+bool make_overlay(Chain *c, VkPhysicalDevice physical)
+{
+    if (c->ovl.image) return true;
+    if (c->ovl_failed) return false;
+    c->ovl_failed = true;
+    if (!make_image(c, physical, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &c->ovl,
+                    {kOverlayMaxW, kOverlayMaxH}, false))
+        return false;
+    for (uint32_t s = 0; s < kSlots; s++) {
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = (VkDeviceSize)kOverlayMaxW * kOverlayMaxH * 4;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (vkCreateBuffer(c->device, &info, nullptr, &c->ovl_buffer[s]) != VK_SUCCESS) return false;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(c->device, c->ovl_buffer[s], &req);
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.allocationSize = req.size;
+        alloc.memoryTypeIndex = memory_type(physical, req.memoryTypeBits,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void *mapped = nullptr;
+        if (alloc.memoryTypeIndex == UINT32_MAX ||
+            vkAllocateMemory(c->device, &alloc, nullptr, &c->ovl_memory[s]) != VK_SUCCESS ||
+            vkBindBufferMemory(c->device, c->ovl_buffer[s], c->ovl_memory[s], 0) != VK_SUCCESS ||
+            vkMapMemory(c->device, c->ovl_memory[s], 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+            return false;
+        c->ovl_pixels[s] = (uint32_t *)mapped;
+    }
+    c->ovl_failed = false;
+    fprintf(stderr, "pw_framegen: Steam Input overlay ready on swapchain %ux%u\n", c->extent.width, c->extent.height);
+    return true;
+}
+
+void free_overlay(Chain *c)
+{
+    free_image(c->device, &c->ovl);
+    for (uint32_t s = 0; s < kSlots; s++) {
+        if (c->ovl_buffer[s]) vkDestroyBuffer(c->device, c->ovl_buffer[s], nullptr);
+        if (c->ovl_memory[s]) vkFreeMemory(c->device, c->ovl_memory[s], nullptr);
+        c->ovl_buffer[s] = VK_NULL_HANDLE;
+        c->ovl_memory[s] = VK_NULL_HANDLE;
+        c->ovl_pixels[s] = nullptr;
+        c->ovl_buffer_gen[s] = 0;
+    }
+    c->ovl_image_gen = 0;
+}
+
 void free_hud(Chain *c)
 {
     free_image(c->device, &c->hud);
@@ -294,6 +356,7 @@ void free_chain(Chain *c)
         free_image(c->device, &c->history[1]);
         for (auto &image : c->output) free_image(c->device, &image);
         free_hud(c);
+        free_overlay(c);
         for (uint32_t s = 0; s < kSlots; s++) {
             if (c->fence[s]) vkDestroyFence(c->device, c->fence[s], nullptr);
             if (c->real_done[s]) vkDestroySemaphore(c->device, c->real_done[s], nullptr);
@@ -465,6 +528,67 @@ void blit_hud(Chain *c, VkCommandBuffer cmd, VkImage target, uint32_t width, uin
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r, VK_FILTER_NEAREST);
 }
 
+/* The Steam Input overlay into its image, when the title showed a new picture since: slot s's buffer gets it, then
+ * the image. false when it is hidden. Leaves the image TRANSFER_SRC. Called with the lock. */
+bool record_overlay(Chain *c, VkCommandBuffer cmd, uint32_t s, uint32_t *width, uint32_t *height)
+{
+    pthread_mutex_lock(&overlay_lock);
+    const uint64_t gen = overlay_gen;
+    const uint32_t w = overlay_w, h = overlay_h;
+    if (!gen) {
+        pthread_mutex_unlock(&overlay_lock);
+        return false;
+    }
+    VkPhysicalDevice physical = physical_of(c->device);
+    if (!physical || !make_overlay(c, physical)) {
+        pthread_mutex_unlock(&overlay_lock);
+        return false;
+    }
+    const bool update = c->ovl_image_gen != gen;
+    if (update && c->ovl_buffer_gen[s] != gen) {
+        memcpy(c->ovl_pixels[s], overlay_pixels, (size_t)w * h * 4);
+        c->ovl_buffer_gen[s] = gen;
+    }
+    pthread_mutex_unlock(&overlay_lock);
+    if (update) {
+        barrier(cmd, c->ovl.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy region{};
+        region.bufferRowLength = w;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {w, h, 1};
+        vkCmdCopyBufferToImage(cmd, c->ovl_buffer[s], c->ovl.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        barrier(cmd, c->ovl.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
+        c->ovl_image_gen = gen;
+    }
+    *width = w;
+    *height = h;
+    return true;
+}
+
+/* The overlay onto an image in TRANSFER_DST layout, centred, its height scaled from 1080 lines to the picture's. */
+void blit_overlay(Chain *c, VkCommandBuffer cmd, VkImage target, uint32_t width, uint32_t height)
+{
+    double scale = c->extent.height / 1080.0;
+    if (width * scale > c->extent.width) scale = (double)c->extent.width / width;
+    int32_t w = (int32_t)(width * scale), h = (int32_t)(height * scale);
+    int32_t x = ((int32_t)c->extent.width - w) / 2, y = ((int32_t)c->extent.height - h) / 2;
+    VkImageBlit r{};
+    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.srcOffsets[1] = {(int32_t)width, (int32_t)height, 1};
+    r.dstOffsets[0] = {x, y, 0};
+    r.dstOffsets[1] = {x + w, y + h, 1};
+    vkCmdBlitImage(cmd, c->ovl.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &r, scale == 1.0 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+}
+
+bool overlay_shown(void)
+{
+    return __atomic_load_n(&overlay_gen, __ATOMIC_ACQUIRE) != 0;
+}
+
 /* What the full overlay shows besides frames, once a second: the size the
  * program draws at and VideoOut's framebuffer, the process's CPU time and
  * the direct memory the title last gave. */
@@ -603,6 +727,11 @@ void drop_chain(Chain *c)
  * and lets it go. */
 VkResult present_counted(Chain *c, VkQueue queue, const VkPresentInfoKHR *info)
 {
+    /* Nothing to draw: the frame goes as the program presented it. */
+    if (!hud() && !overlay_shown()) {
+        pthread_mutex_unlock(&lock);
+        return real_QueuePresentKHR(queue, info);
+    }
     /* More than the table takes: this frame goes without a counter. */
     if (info->waitSemaphoreCount > kMaxPresentWaits) {
         pthread_mutex_unlock(&lock);
@@ -621,12 +750,14 @@ VkResult present_counted(Chain *c, VkQueue queue, const VkPresentInfoKHR *info)
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(cmd, 0);
     vkBeginCommandBuffer(cmd, &begin);
-    uint32_t hud_w = 0, hud_h = 0;
-    const bool drawn = record_hud(c, cmd, s, &hud_w, &hud_h);
+    uint32_t hud_w = 0, hud_h = 0, ovl_w = 0, ovl_h = 0;
+    const bool drawn = hud() && record_hud(c, cmd, s, &hud_w, &hud_h);
+    const bool overlay = record_overlay(c, cmd, s, &ovl_w, &ovl_h);
     VkImage frame = c->images[info->pImageIndices[0]];
     barrier(cmd, frame, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     if (drawn) blit_hud(c, cmd, frame, hud_w, hud_h);
+    if (overlay) blit_overlay(c, cmd, frame, ovl_w, ovl_h);
     barrier(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     vkEndCommandBuffer(cmd);
@@ -829,9 +960,35 @@ extern "C" void pw_hud_memory(uint64_t used, uint64_t peak)
     __atomic_store_n(&memory_mib, (used_mib << 32 | peak_mib) | (used_mib || peak_mib ? 0 : 1), __ATOMIC_RELAXED);
 }
 
+/* The title's Steam Input overlay: width x height straight RGBA (R in the low byte), at most 1600x900, drawn for a
+ * 1080-line screen; NULL hides it. Shown over every picture the program presents from the next one. */
+extern "C" void pw_sc_overlay_show(const uint32_t *rgba, uint32_t width, uint32_t height)
+{
+    pthread_mutex_lock(&overlay_lock);
+    if (!rgba || !width || !height || width > kOverlayMaxW || height > kOverlayMaxH) {
+        __atomic_store_n(&overlay_gen, 0, __ATOMIC_RELEASE);
+    } else {
+        if (!overlay_pixels) overlay_pixels = (uint32_t *)malloc((size_t)kOverlayMaxW * kOverlayMaxH * 4);
+        if (overlay_pixels) {
+            memcpy(overlay_pixels, rgba, (size_t)width * height * 4);
+            overlay_w = width;
+            overlay_h = height;
+            __atomic_store_n(&overlay_gen, overlay_next_gen++, __ATOMIC_RELEASE);
+        }
+    }
+    pthread_mutex_unlock(&overlay_lock);
+}
+
+/* Presents are wrapped for frame generation, the counter, or the Steam Input overlay (on unless PW_SC_OVERLAY=0). */
+bool overlay_enabled(void)
+{
+    const char *v = getenv("PW_SC_OVERLAY");
+    return !v || strcmp(v, "0") != 0;
+}
+
 extern "C" PFN_vkVoidFunction pw_framegen_resolve(VkInstance instance, const char *name, PFN_vkVoidFunction real)
 {
-    if (!name || !real || (!factor() && !counter_only())) return real;
+    if (!name || !real || (!factor() && !counter_only() && !overlay_enabled())) return real;
     if (instance) instance_seen = instance;
     PFN_vkVoidFunction ours = wrap(name, real);
     return ours ? ours : real;

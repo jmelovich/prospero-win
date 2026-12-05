@@ -52,6 +52,7 @@
 #include "pw_audio_route.h"
 #include "pw_audio_mix.h"
 #include "pw_pad_ps5.h"
+#include "../src/pw_sc_overlay.h"
 #include "pw_hid_ps5.h"
 #include "pw_osk_ps5.h"
 #include "pw_videoout_ps5.h"
@@ -506,6 +507,136 @@ static int sc_config_refresh(const char *title, uint64_t now)
         }
     }
     if (rc == 1) { sc_mtime = mtime; sc_loaded = 1; return 1; }
+    return 0;
+}
+
+/* The Steam Input overlay (src/pw_sc_overlay.h), drawn by libvulkan.prx over the game's frames
+ * (wine/ps5/pw_framegen.cpp, pw_sc_overlay_show). */
+static PwScOverlay sc_overlay;
+static uint32_t sc_overlay_pixels[PW_SC_OVERLAY_W * PW_SC_OVERLAY_H];
+static void (*sc_overlay_show)(const uint32_t *, uint32_t, uint32_t);
+static int sc_overlay_looked;
+
+static void sc_overlay_push(const PwPrxDescriptor *ntdll, int shown)
+{
+    if (!sc_overlay_show && !sc_overlay_looked) {
+        void *(*wine_dlsym)(void *, const char *) =
+            (void *(*)(void *, const char *))(uintptr_t)pw_prx_lookup(ntdll, "dlsym");
+        sc_overlay_looked = 1;
+        if (wine_dlsym)
+            sc_overlay_show = (void (*)(const uint32_t *, uint32_t, uint32_t))(uintptr_t)wine_dlsym(NULL,
+                                                                                               "pw_sc_overlay_show");
+        PS5LOG_LOG("PW_WINE64 steam_input overlay %s", sc_overlay_show ? "drawn by the driver" : "has no driver");
+    }
+    if (!sc_overlay_show) return;
+    if (shown) {
+        pw_sc_overlay_draw(&sc_overlay, &sc_config, sc_overlay_pixels, PW_SC_OVERLAY_W);
+        sc_overlay_show(sc_overlay_pixels, PW_SC_OVERLAY_W, PW_SC_OVERLAY_H);
+    } else {
+        sc_overlay_show(NULL, 0, 0);
+    }
+}
+
+/* This title's Steam app, from Playden's installs (runtime-state/installs.json: "title_id":"X","app_id":N); 0 unknown. */
+static uint32_t sc_steam_app(const char *title)
+{
+    static uint32_t app;
+    static int looked;
+    if (looked) return app;
+    looked = 1;
+    FILE *f = fopen("/data/playden/runtime-state/installs.json", "rb");
+    if (!f) return 0;
+    static char text[1 << 18];
+    size_t n = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[n] = 0;
+    char key[64];
+    snprintf(key, sizeof(key), "\"title_id\":\"%s\",\"app_id\":", title);
+    const char *at = strstr(text, key);
+    if (at) app = (uint32_t)strtoul(at + strlen(key), NULL, 10);
+    return app;
+}
+
+/* The community layouts Playden fetched for this game and the Steam Controller (steam/controller_layout_cache.h). */
+static void sc_overlay_community(const char *title)
+{
+    uint32_t app = sc_steam_app(title);
+    sc_overlay.community_count = 0;
+    sc_overlay.community_note[0] = 0;
+    if (!app) {
+        snprintf(sc_overlay.community_note, sizeof(sc_overlay.community_note), "This game's Steam app is unknown.");
+        return;
+    }
+    char path[128], line[256];
+    snprintf(path, sizeof(path), "/data/scinput/community/%u/controller_triton/index.txt", app);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    while (sc_overlay.community_count < PW_SC_COMMUNITY_MAX && fgets(line, sizeof(line), f)) {
+        PwScCommunityLayout *l = &sc_overlay.community[sc_overlay.community_count];
+        char *title_at = NULL, *end = NULL;
+        unsigned long long id = strtoull(line, &end, 10);
+        if (!end || *end != '\t') continue;
+        l->votes_up = (uint32_t)strtoul(end + 1, &end, 10);
+        if (!end || *end != '\t') continue;
+        l->votes_down = (uint32_t)strtoul(end + 1, &title_at, 10);
+        if (!title_at || *title_at != '\t') continue;
+        title_at++;
+        title_at[strcspn(title_at, "\r\n")] = 0;
+        /* the overlay's font is ASCII: other characters show as '?' */
+        size_t k = 0;
+        for (const unsigned char *c = (const unsigned char *)title_at; *c && k < sizeof(l->title) - 1; c++) {
+            if ((*c & 0xc0) == 0x80) continue;
+            l->title[k++] = *c >= 32 && *c < 127 ? (char)*c : '?';
+        }
+        l->title[k] = 0;
+        l->id = id;
+        sc_overlay.community_count++;
+    }
+    fclose(f);
+}
+
+/* Applies community layout id: loaded as the layout in use, not saved until the player saves. */
+static int sc_overlay_apply_community(const char *title, uint64_t id)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/data/scinput/community/%u/controller_triton/%llu.vdf", sc_steam_app(title),
+             (unsigned long long)id);
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    static char text[1 << 20];
+    size_t n = fread(text, 1, sizeof(text), f);
+    fclose(f);
+    static PwScConfig loaded;
+    char error[96] = "";
+    if (pw_sc_config_load(&loaded, text, n, error, sizeof(error)) != 0) {
+        PS5LOG_LOG("PW_WINE64 steam_input community %llu refused: %s", (unsigned long long)id, error);
+        return -1;
+    }
+    sc_config = loaded;
+    PS5LOG_LOG("PW_WINE64 steam_input community %llu applied groups=%u presets=%u", (unsigned long long)id,
+               sc_config.groups, sc_config.presets);
+    return 0;
+}
+
+/* Writes the layout the overlay edited to /data/scinput/<title>.vdf, open to everyone as Playden's data is. */
+static int sc_overlay_save(const char *title)
+{
+    static char text[1 << 18];
+    size_t n = pw_sc_config_write(&sc_config, text, sizeof(text));
+    char path[96], temp[104];
+    if (!n) return -1;
+    snprintf(path, sizeof(path), "/data/scinput/%s.vdf", title);
+    snprintf(temp, sizeof(temp), "%s.tmp", path);
+    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return -1;
+    int ok = write(fd, text, n) == (ssize_t)n;
+    (void)fchmod(fd, 0666);
+    ok = close(fd) == 0 && ok;
+    if (!ok || rename(temp, path) != 0) { unlink(temp); return -1; }
+    /* the file is what is loaded now: no reload, no release */
+    struct stat st;
+    if (stat(path, &st) == 0) { sc_mtime = st.st_mtime; snprintf(sc_source, sizeof(sc_source), "%s", path); }
+    PS5LOG_LOG("PW_WINE64 steam_input saved %s (%zu bytes)", path, n);
     return 0;
 }
 
@@ -3202,6 +3333,10 @@ int main(int argc, char **argv)
             if (post_input) posted += pw_wine_post_inputs(&input_backlog, map_events, count, post_input, &dropped);
             refused += dropped;
         }
+        if (sc_was_on && !sc_on && sc_overlay.open) {
+            sc_overlay.open = 0;
+            sc_overlay_push(start.descriptor, 0);
+        }
         if (sc_was_on && !sc_on) {
             size_t count = pw_wine_sc_input_release(&sc_state, map_events, PW_INPUT_MAP_EVENT_MAX), dropped = 0;
             if (post_input) posted += pw_wine_post_inputs(&input_backlog, map_events, count, post_input, &dropped);
@@ -3392,9 +3527,82 @@ int main(int argc, char **argv)
             map_pad.core.previous_buttons = map_pad.core.pressed_edges = map_pad.core.released_edges = 0;
         } else if (sc_on) {
             static PwScFeedFrame sc_frames[64];
+            static int sc_qam_held, sc_overlay_ready;
             size_t frames = pw_pad_ps5_feed_take(sc_frames, 64);
-            map_count = pw_wine_sc_input(&sc_state, &sc_config, sc_frames, frames, seen, &map_pad,
-                                         map_events, PW_INPUT_MAP_EVENT_MAX);
+            /* the ... button opens and closes the overlay */
+            int toggle = 0;
+            for (size_t f = 0; f < frames; f++) {
+                int held = (sc_frames[f].controls >> PW_SCI_QAM) & 1;
+                if (held && !sc_qam_held) toggle = !toggle;
+                sc_qam_held = held;
+            }
+            if (!sc_overlay_ready) { pw_sc_overlay_init(&sc_overlay, title_id); sc_overlay_ready = 1; }
+            if (toggle && !sc_overlay.open) {
+                size_t count = pw_wine_sc_input_release(&sc_state, map_events, PW_INPUT_MAP_EVENT_MAX), dropped = 0;
+                posted += pw_wine_post_inputs(&input_backlog, map_events, count, post_input, &dropped);
+                refused += dropped;
+                sc_overlay_community(title_id);
+                pw_sc_overlay_open(&sc_overlay);
+            } else if (toggle) {
+                sc_overlay.open = 0;
+                sc_overlay_push(start.descriptor, 0);
+                pw_sc_input_init(&sc_state);
+            }
+            if (sc_overlay.open) {
+                for (size_t f = 0; f < frames && sc_overlay.open; f++) {
+                    PwScState state;
+                    uint32_t step = f ? (sc_frames[f].t_ms - sc_frames[f - 1].t_ms) * 1000u : 4000u;
+                    pw_wine_sc_state(&sc_frames[f], &state);
+                    state.controls &= ~(1u << PW_SCI_QAM);
+                    int action = pw_sc_overlay_tick(&sc_overlay, &sc_config, &state, step > 50000u ? 50000u : step);
+                    if (action == PW_SC_OVERLAY_SAVE) {
+                        int saved = sc_overlay_save(title_id) == 0;
+                        snprintf(sc_overlay.status, sizeof(sc_overlay.status), "%s",
+                                 saved ? "Layout saved" : "Could not save the layout");
+                        if (saved) sc_overlay.changed = 0;
+                        sc_overlay.dirty = 1;
+                    } else if (action == PW_SC_OVERLAY_DISCARD) {
+                        sc_loaded = 0;
+                        sc_source[0] = 0;
+                        sc_checked_ns = 0;
+                        (void)sc_config_refresh(title_id, now_ns());
+                        sc_overlay.changed = 0;
+                        snprintf(sc_overlay.status, sizeof(sc_overlay.status), "Changes discarded");
+                        sc_overlay.dirty = 1;
+                    } else if (action == PW_SC_OVERLAY_COMMUNITY) {
+                        const char *name = "";
+                        for (int k = 0; k < sc_overlay.community_count; k++)
+                            if (sc_overlay.community[k].id == sc_overlay.community_pick) name = sc_overlay.community[k].title;
+                        if (sc_overlay_apply_community(title_id, sc_overlay.community_pick) == 0) {
+                            snprintf(sc_overlay.status, sizeof(sc_overlay.status), "Applied: %.40s", name);
+                            snprintf(sc_config.title, sizeof(sc_config.title), "%s", name);
+                            sc_overlay.changed = 1;
+                            sc_overlay.page = PW_SC_PAGE_HOME;
+                        } else {
+                            snprintf(sc_overlay.status, sizeof(sc_overlay.status), "That layout could not be read");
+                        }
+                        sc_overlay.dirty = 1;
+                    } else if (action == PW_SC_OVERLAY_CLOSE) {
+                        sc_overlay.open = 0;
+                    }
+                }
+                if (!sc_overlay.open) {
+                    sc_overlay_push(start.descriptor, 0);
+                    pw_sc_input_init(&sc_state);
+                } else if (sc_overlay.dirty) {
+                    sc_overlay.dirty = 0;
+                    sc_overlay_push(start.descriptor, 1);
+                }
+                /* the game has an idle controller meanwhile */
+                map_pad = *seen;
+                map_pad.core.previous_buttons = map_pad.core.pressed_edges = map_pad.core.released_edges = 0;
+                map_pad.left_stick.x = map_pad.left_stick.y = map_pad.right_stick.x = map_pad.right_stick.y = 128;
+                map_pad.l2 = map_pad.r2 = 0;
+                map_pad.finger_down = map_pad.touch_held = 0;
+            } else {
+                map_count = pw_wine_sc_input(&sc_state, &sc_config, sc_frames, frames, seen, &map_pad,
+                                             map_events, PW_INPUT_MAP_EVENT_MAX);
+            }
             sc_stats_tick(frames, map_count);
         } else if (pad_read && game_input.map.on && others_idle) {
             map_pad = *seen;

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #include "pw_sc_input.h"
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,11 +32,12 @@ int pw_sc_source_from_name(const char *name)
 
 enum {
     MODE_NONE, MODE_FOUR_BUTTONS, MODE_DPAD, MODE_JOYSTICK_MOVE, MODE_JOYSTICK_CAMERA, MODE_ABSOLUTE_MOUSE,
-    MODE_MOUSE_JOYSTICK, MODE_TRIGGER, MODE_SCROLLWHEEL, MODE_SINGLE_BUTTON, MODE_SWITCHES, MODE_COUNT
+    MODE_MOUSE_JOYSTICK, MODE_TRIGGER, MODE_SCROLLWHEEL, MODE_SINGLE_BUTTON, MODE_SWITCHES, MODE_FLICKSTICK,
+    MODE_JOYSTICK_MOUSE, MODE_COUNT
 };
 static const char *const mode_names[MODE_COUNT] = {
     "", "four_buttons", "dpad", "joystick_move", "joystick_camera", "absolute_mouse",
-    "mouse_joystick", "trigger", "scrollwheel", "single_button", "switches",
+    "mouse_joystick", "trigger", "scrollwheel", "single_button", "switches", "flickstick", "joystick_mouse",
 };
 
 enum {
@@ -48,9 +50,9 @@ static const char *const input_names[IN_COUNT] = {
     "right_bumper", "button_back_left", "button_back_right", "button_back_left_upper", "button_back_right_upper",
 };
 
-enum { ACT_FULL, ACT_START, ACT_RELEASE, ACT_LONG, ACT_DOUBLE, ACT_COUNT };
+enum { ACT_FULL, ACT_START, ACT_RELEASE, ACT_LONG, ACT_DOUBLE, ACT_SOFT, ACT_COUNT };
 static const char *const activator_names[ACT_COUNT] = {
-    "Full_Press", "Start_Press", "Release_Press", "Long_Press", "Double_Press",
+    "Full_Press", "Start_Press", "Release_Press", "Long_Press", "Double_Press", "Soft_Press",
 };
 
 enum { BIND_NONE, BIND_PAD, BIND_KEY, BIND_MOUSE, BIND_WHEEL, BIND_PRESET, BIND_HOLD_LAYER, BIND_ADD_LAYER,
@@ -119,9 +121,12 @@ static int fail(Loader *l, const char *what)
 /* One "binding" line into config->binding. Unknown bindings become BIND_NONE so the count stays honest. */
 static void parse_binding(PwScConfig *c, const char *text, PwSciBinding *b)
 {
-    char word[32] = "", a1[48] = "", a2[48] = "";
+    char word[32] = "", a1[48] = "", a2[48] = "", head[128];
     memset(b, 0, sizeof(*b));
-    if (sscanf(text, "%31s %47s %47s", word, a1, a2) < 2) return;
+    /* Steam writes "<binding>, <label>, <icon>": the binding is what comes before the first comma */
+    snprintf(head, sizeof(head), "%s", text);
+    head[strcspn(head, ",")] = 0;
+    if (sscanf(head, "%31s %47s %47s", word, a1, a2) < 2) return;
     if (!strcasecmp(word, "xinput_button")) {
         for (size_t i = 0; i < sizeof(pad_buttons) / sizeof(pad_buttons[0]); i++)
             if (!strcasecmp(a1, pad_buttons[i].name)) { b->kind = BIND_PAD; b->code = (uint16_t)i; }
@@ -156,7 +161,12 @@ static int load_group(Loader *l, const PwVdf *g)
     PwSciGroup *group = &c->group[c->groups];
     memset(group, 0, sizeof(*group));
     group->vdf_id = atoi(pw_vdf_get(g, "id", "-1"));
-    int mode = index_of(mode_names, MODE_COUNT, pw_vdf_get(g, "mode", ""));
+    const char *mode_name = pw_vdf_get(g, "mode", "");
+    int mode = index_of(mode_names, MODE_COUNT, mode_name);
+    /* modes this engine runs as a close one */
+    if (mode < 0 && (!strcasecmp(mode_name, "gyro_to_mouse") || !strcasecmp(mode_name, "mouse_region")))
+        mode = MODE_ABSOLUTE_MOUSE;
+    if (mode < 0 && !strcasecmp(mode_name, "gyro_to_joystick")) mode = MODE_MOUSE_JOYSTICK;
     group->mode = (uint8_t)(mode < 0 ? MODE_NONE : mode);
     group->sensitivity = 100;
     group->output = 0xff;               /* per source, below */
@@ -488,6 +498,7 @@ static uint32_t run_group(PwScInput *in, const PwSciGroup *g, int source, const 
         break;
     }
     case MODE_JOYSTICK_CAMERA:
+    case MODE_JOYSTICK_MOUSE:
         if (p.has_xy && p.touched &&
             (int64_t)p.x * p.x + (int64_t)p.y * p.y > (int64_t)g->deadzone * g->deadzone) {
             double speed = 1500.0 * sens * tick_us / 1e6;           /* pixels at full tilt */
@@ -496,6 +507,36 @@ static uint32_t run_group(PwScInput *in, const PwSciGroup *g, int source, const 
         }
         if (p.click) on |= 1u << IN_CLICK;
         break;
+    case MODE_FLICKSTICK: {
+        /* Past the outer edge the camera turns at once to where the stick points (a flick), then follows the stick
+         * round; back inside, it stops. Turns go out as mouse motion, sensitivity percent of 10 dots a degree. */
+        double r = p.has_xy ? sqrt((double)p.x * p.x + (double)p.y * p.y) / 32767.0 : 0;
+        double angle = atan2((double)p.x, (double)p.y) * 180.0 / PI;   /* 0 up, clockwise */
+        double dots = 10.0 * sens;
+        if (r > 0.85) {
+            if (!in->flick_on[source]) in->flick_left[source] += (float)angle;
+            else {
+                double d = angle - in->flick_angle[source];
+                if (d > 180) d -= 360;
+                if (d < -180) d += 360;
+                in->pointer_x += (int64_t)(d * dots * 65536);
+            }
+            in->flick_on[source] = 1;
+            in->flick_angle[source] = (float)angle;
+        } else if (r < 0.7) {
+            in->flick_on[source] = 0;
+        }
+        /* a flick spreads over about 100 ms */
+        if (in->flick_left[source] != 0.0f) {
+            double step = 180.0 * 10.0 * tick_us / 1e6;
+            double turn = fabs(in->flick_left[source]) <= step ? in->flick_left[source] :
+                          (in->flick_left[source] > 0 ? step : -step);
+            in->flick_left[source] -= (float)turn;
+            in->pointer_x += (int64_t)(turn * dots * 65536);
+        }
+        if (p.click) on |= 1u << IN_CLICK;
+        break;
+    }
     case MODE_ABSOLUTE_MOUSE:
         if (source == SRC_GYRO) {
             double yaw = (s->gyro[2] - in->gyro_bias[2]) / 16.0, pitch = (s->gyro[0] - in->gyro_bias[0]) / 16.0;
@@ -589,9 +630,10 @@ size_t pw_sc_input_tick(PwScInput *in, const PwScConfig *c, const PwScState *s, 
                         PwInputMapEvent *events, size_t max)
 {
     Out o = {events, 0, max};
-    uint32_t on_inputs[PW_SCI_MAX_GROUPS];
+    uint32_t on_inputs[PW_SCI_MAX_GROUPS], soft[PW_SCI_MAX_GROUPS];
     uint8_t pad_analog[2] = {0, 0};
     memset(on_inputs, 0, sizeof(on_inputs));
+    memset(soft, 0, sizeof(soft));
     memset(pad, 0, sizeof(*pad));
     pad->lx = pad->ly = pad->rx = pad->ry = 128;
     in->now_us += tick_us;
@@ -600,7 +642,15 @@ size_t pw_sc_input_tick(PwScInput *in, const PwScConfig *c, const PwScState *s, 
     for (int source = 0; source < PW_SCI_SOURCES; source++) {
         int g = group_for(in, c, source);
         in->active_group[source] = (int16_t)g;
-        if (g >= 0 && g < c->groups) on_inputs[g] |= run_group(in, &c->group[g], source, s, tick_us, pad, pad_analog);
+        if (g >= 0 && g < c->groups) {
+            on_inputs[g] |= run_group(in, &c->group[g], source, s, tick_us, pad, pad_analog);
+            /* a soft pull: a trigger past about a third of its travel; any other input is soft when it is on */
+            if (c->group[g].mode == MODE_TRIGGER) {
+                if (physical(s, source).value > 11000) soft[g] |= 1u << IN_CLICK;
+            } else {
+                soft[g] |= on_inputs[g];
+            }
+        }
     }
 
     /* Activators: a transition presses or lets go of its bindings. */
@@ -643,6 +693,9 @@ size_t pw_sc_input_tick(PwScInput *in, const PwScConfig *c, const PwScState *s, 
                     break;
                 case ACT_DOUBLE:
                     active = held && in->taps[g][i] >= 2;
+                    break;
+                case ACT_SOFT:
+                    active = (soft[g] >> input->id) & 1;
                     break;
                 }
                 if (in->pulse_until[g][slot] > in->now_us) active = 1;
@@ -687,4 +740,469 @@ size_t pw_sc_input_release(PwScInput *in, PwInputMapEvent *events, size_t max)
     pw_sc_input_init(in);
     in->preset = preset;
     return o.count < max ? o.count : max;
+}
+
+/* ── editing and writing ───────────────────────────────────────────────── */
+
+static const char *const source_labels[PW_SCI_SOURCES] = {
+    "Buttons", "D-pad", "Left Trackpad", "Right Trackpad", "Left Joystick", "Right Joystick",
+    "Left Trigger", "Right Trigger", "Bumpers, Menu and Grips", "Gyro",
+};
+static const char *const mode_labels[MODE_COUNT] = {
+    "None", "Buttons", "Directional Pad", "Joystick", "Joystick Mouse", "Mouse", "Mouse-like Joystick",
+    "Trigger", "Scroll Wheel", "Single Button", "Switches", "Flick Stick", "Joystick Mouse",
+};
+
+const char *pw_sc_source_label(int source)
+{
+    return source >= 0 && source < PW_SCI_SOURCES ? source_labels[source] : "";
+}
+
+const char *pw_sc_mode_label(int mode)
+{
+    return mode >= 0 && mode < MODE_COUNT ? mode_labels[mode] : "";
+}
+
+int pw_sc_source_modes(int source, int *modes, int max)
+{
+    static const int diamond[] = {MODE_FOUR_BUTTONS, MODE_NONE};
+    static const int dpad[] = {MODE_DPAD, MODE_FOUR_BUTTONS, MODE_NONE};
+    static const int pad[] = {MODE_ABSOLUTE_MOUSE, MODE_DPAD, MODE_JOYSTICK_MOVE, MODE_MOUSE_JOYSTICK, MODE_SCROLLWHEEL,
+                              MODE_FOUR_BUTTONS, MODE_SINGLE_BUTTON, MODE_NONE};
+    static const int stick[] = {MODE_JOYSTICK_MOVE, MODE_JOYSTICK_CAMERA, MODE_JOYSTICK_MOUSE, MODE_FLICKSTICK,
+                                MODE_DPAD, MODE_NONE};
+    static const int trigger[] = {MODE_TRIGGER, MODE_SINGLE_BUTTON, MODE_NONE};
+    static const int switches[] = {MODE_SWITCHES};
+    static const int gyro[] = {MODE_NONE, MODE_ABSOLUTE_MOUSE, MODE_MOUSE_JOYSTICK};
+    const int *list;
+    int n;
+#define PICK(a) (list = a, n = (int)(sizeof(a) / sizeof(a[0])))
+    switch (source) {
+    case SRC_DIAMOND: PICK(diamond); break;
+    case SRC_DPAD: PICK(dpad); break;
+    case SRC_LPAD: case SRC_RPAD: PICK(pad); break;
+    case SRC_LSTICK: case SRC_RSTICK: PICK(stick); break;
+    case SRC_LTRIG: case SRC_RTRIG: PICK(trigger); break;
+    case SRC_SWITCH: PICK(switches); break;
+    case SRC_GYRO: PICK(gyro); break;
+    default: return 0;
+    }
+#undef PICK
+    if (n > max) n = max;
+    memcpy(modes, list, (size_t)n * sizeof(int));
+    return n;
+}
+
+int pw_sc_mode_inputs(int mode, int source, int *inputs, int max)
+{
+    int n = 0;
+#define ADD(i) do { if (n < max) inputs[n++] = (i); } while (0)
+    switch (mode) {
+    case MODE_FOUR_BUTTONS: ADD(IN_A); ADD(IN_B); ADD(IN_X); ADD(IN_Y); break;
+    case MODE_DPAD:
+        ADD(IN_NORTH); ADD(IN_SOUTH); ADD(IN_WEST); ADD(IN_EAST);
+        if (source != SRC_DPAD) ADD(IN_CLICK);
+        break;
+    case MODE_SCROLLWHEEL: ADD(IN_CW); ADD(IN_CCW); ADD(IN_CLICK); break;
+    case MODE_SWITCHES:
+        ADD(IN_ESCAPE); ADD(IN_MENU); ADD(IN_LBUMPER); ADD(IN_RBUMPER);
+        ADD(IN_BACK_L); ADD(IN_BACK_R); ADD(IN_BACK_L_UP); ADD(IN_BACK_R_UP);
+        break;
+    case MODE_NONE: break;
+    default:
+        if (source != SRC_GYRO) ADD(IN_CLICK);
+        break;
+    }
+#undef ADD
+    return n;
+}
+
+const char *pw_sc_input_label(int input, int source)
+{
+    switch (input) {
+    case IN_A: return "A Button";
+    case IN_B: return "B Button";
+    case IN_X: return "X Button";
+    case IN_Y: return "Y Button";
+    case IN_NORTH: return "Up";
+    case IN_SOUTH: return "Down";
+    case IN_EAST: return "Right";
+    case IN_WEST: return "Left";
+    case IN_CLICK:
+        return source == SRC_LTRIG || source == SRC_RTRIG ? "Full Pull" : "Click";
+    case IN_CW: return "Scroll Clockwise";
+    case IN_CCW: return "Scroll Counter-clockwise";
+    case IN_ESCAPE: return "Menu Button";
+    case IN_MENU: return "View Button";
+    case IN_LBUMPER: return "Left Bumper";
+    case IN_RBUMPER: return "Right Bumper";
+    case IN_BACK_L: return "L4 (Left Grip)";
+    case IN_BACK_R: return "R4 (Right Grip)";
+    case IN_BACK_L_UP: return "L5 (Left Upper Grip)";
+    case IN_BACK_R_UP: return "R5 (Right Upper Grip)";
+    default: return "";
+    }
+}
+
+int pw_sc_source_group(const PwScConfig *c, int preset, int source)
+{
+    if (preset < 0 || preset >= c->presets || source < 0 || source >= PW_SCI_SOURCES) return -1;
+    return c->preset[preset].group[source];
+}
+
+int pw_sc_group_mode(const PwScConfig *c, int group)
+{
+    return group >= 0 && group < c->groups ? c->group[group].mode : MODE_NONE;
+}
+
+static PwSciInput *find_input(PwSciGroup *g, int input, int add)
+{
+    for (int i = 0; i < g->inputs; i++)
+        if (g->input[i].id == input) return &g->input[i];
+    if (!add || g->inputs >= PW_SCI_INPUTS_PER_GROUP) return NULL;
+    PwSciInput *in = &g->input[g->inputs++];
+    memset(in, 0, sizeof(*in));
+    in->id = (uint8_t)input;
+    return in;
+}
+
+int pw_sc_set_binding(PwScConfig *c, int group, int input, PwSciBinding binding)
+{
+    if (group < 0 || group >= c->groups) return -1;
+    PwSciInput *in = find_input(&c->group[group], input, 1);
+    if (!in) return -1;
+    in->activators = 1;
+    in->activator[0].type = ACT_FULL;
+    in->activator[0].long_ms = 300;
+    in->activator[0].first = c->bindings;
+    in->activator[0].count = 0;
+    if (binding.kind == BIND_NONE) return 0;
+    if (c->bindings >= PW_SCI_MAX_BINDINGS) return -1;
+    c->binding[c->bindings++] = binding;
+    in->activator[0].count = 1;
+    return 0;
+}
+
+PwSciBinding pw_sc_get_binding(const PwScConfig *c, int group, int input)
+{
+    PwSciBinding none = {0, 0, 0};
+    if (group < 0 || group >= c->groups) return none;
+    const PwSciGroup *g = &c->group[group];
+    for (int i = 0; i < g->inputs; i++) {
+        if (g->input[i].id != input) continue;
+        for (int a = 0; a < g->input[i].activators; a++)
+            if (g->input[i].activator[a].type == ACT_FULL && g->input[i].activator[a].count)
+                return c->binding[g->input[i].activator[a].first];
+        if (g->input[i].activators && g->input[i].activator[0].count)
+            return c->binding[g->input[i].activator[0].first];
+    }
+    return none;
+}
+
+static PwSciBinding pad_binding(const char *name)
+{
+    PwSciBinding b = {0, 0, 0};
+    for (size_t i = 0; i < sizeof(pad_buttons) / sizeof(pad_buttons[0]); i++)
+        if (!strcmp(pad_buttons[i].name, name)) { b.kind = BIND_PAD; b.code = (uint16_t)i; }
+    return b;
+}
+
+/* A new group of mode for source, with the bindings Steam gives that mode by default. */
+static int new_group(PwScConfig *c, int source, int mode)
+{
+    if (c->groups >= PW_SCI_MAX_GROUPS) return -1;
+    int vdf_id = 0;
+    for (int i = 0; i < c->groups; i++)
+        if (c->group[i].vdf_id >= vdf_id) vdf_id = c->group[i].vdf_id + 1;
+    int g = c->groups++;
+    PwSciGroup *group = &c->group[g];
+    memset(group, 0, sizeof(*group));
+    group->vdf_id = vdf_id;
+    group->mode = (uint8_t)mode;
+    group->sensitivity = 100;
+    group->output = 0xff;
+    group->requires_click = 0xff;
+    group->deadzone = 3000;
+    int right = source == SRC_RSTICK || source == SRC_RPAD;
+    switch (mode) {
+    case MODE_FOUR_BUTTONS:
+        pw_sc_set_binding(c, g, IN_A, pad_binding("A"));
+        pw_sc_set_binding(c, g, IN_B, pad_binding("B"));
+        pw_sc_set_binding(c, g, IN_X, pad_binding("X"));
+        pw_sc_set_binding(c, g, IN_Y, pad_binding("Y"));
+        break;
+    case MODE_DPAD:
+        pw_sc_set_binding(c, g, IN_NORTH, pad_binding("DPAD_UP"));
+        pw_sc_set_binding(c, g, IN_SOUTH, pad_binding("DPAD_DOWN"));
+        pw_sc_set_binding(c, g, IN_WEST, pad_binding("DPAD_LEFT"));
+        pw_sc_set_binding(c, g, IN_EAST, pad_binding("DPAD_RIGHT"));
+        break;
+    case MODE_JOYSTICK_MOVE:
+        if (source == SRC_LSTICK || source == SRC_RSTICK)
+            pw_sc_set_binding(c, g, IN_CLICK, pad_binding(right ? "JOYSTICK_RIGHT" : "JOYSTICK_LEFT"));
+        break;
+    case MODE_ABSOLUTE_MOUSE:
+        if (source != SRC_GYRO) pw_sc_set_binding(c, g, IN_CLICK, (PwSciBinding){BIND_MOUSE, 0, 0});
+        break;
+    case MODE_SCROLLWHEEL:
+        pw_sc_set_binding(c, g, IN_CW, (PwSciBinding){BIND_WHEEL, 0, 0});
+        pw_sc_set_binding(c, g, IN_CCW, (PwSciBinding){BIND_WHEEL, 1, 0});
+        break;
+    case MODE_SWITCHES:
+        pw_sc_set_binding(c, g, IN_ESCAPE, pad_binding("START"));
+        pw_sc_set_binding(c, g, IN_MENU, pad_binding("SELECT"));
+        pw_sc_set_binding(c, g, IN_LBUMPER, pad_binding("SHOULDER_LEFT"));
+        pw_sc_set_binding(c, g, IN_RBUMPER, pad_binding("SHOULDER_RIGHT"));
+        break;
+    default:
+        break;
+    }
+    return g;
+}
+
+int pw_sc_set_source_mode(PwScConfig *c, int preset, int source, int mode)
+{
+    if (preset < 0 || preset >= c->presets || source < 0 || source >= PW_SCI_SOURCES) return -1;
+    if (mode == MODE_NONE) {
+        c->preset[preset].group[source] = -1;
+        return -1;
+    }
+    int g = new_group(c, source, mode);
+    if (g >= 0) c->preset[preset].group[source] = (int16_t)g;
+    return g;
+}
+
+/* key names: Steam's, and a label */
+static const struct { uint8_t vk; const char *name, *label; } key_names[] = {
+    {0x20, "SPACE", "Space"}, {0x0d, "RETURN", "Enter"}, {0x1b, "ESCAPE", "Esc"}, {0x09, "TAB", "Tab"},
+    {0x08, "BACKSPACE", "Backspace"}, {0xa0, "LEFT_SHIFT", "Shift"}, {0xa2, "LEFT_CONTROL", "Ctrl"},
+    {0xa4, "LEFT_ALT", "Alt"}, {0xa1, "RIGHT_SHIFT", "Right Shift"}, {0xa3, "RIGHT_CONTROL", "Right Ctrl"},
+    {0xa5, "RIGHT_ALT", "Right Alt"}, {0x26, "UP_ARROW", "Up Arrow"}, {0x28, "DOWN_ARROW", "Down Arrow"},
+    {0x25, "LEFT_ARROW", "Left Arrow"}, {0x27, "RIGHT_ARROW", "Right Arrow"}, {0x21, "PAGE_UP", "Page Up"},
+    {0x22, "PAGE_DOWN", "Page Down"}, {0x24, "HOME", "Home"}, {0x23, "END", "End"}, {0x2d, "INSERT", "Insert"},
+    {0x2e, "DELETE", "Delete"}, {0x14, "CAPSLOCK", "Caps Lock"}, {0xbe, "PERIOD", "."}, {0xbc, "COMMA", ","},
+    {0xba, "SEMICOLON", ";"}, {0xde, "SINGLE_QUOTE", "'"}, {0xbf, "FORWARD_SLASH", "/"}, {0xdc, "BACKSLASH", "\\"},
+    {0xbd, "DASH", "-"}, {0xbb, "EQUALS", "="}, {0xdb, "LEFT_BRACKET", "["}, {0xdd, "RIGHT_BRACKET", "]"},
+    {0xc0, "BACK_TICK", "`"}, {0x2c, "PRINTSCREEN", "Print Screen"}, {0x13, "PAUSE", "Pause"},
+};
+
+static void key_name(int vk, char *name, size_t n, int label)
+{
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) { snprintf(name, n, "%c", vk); return; }
+    if (vk >= 0x70 && vk <= 0x87) { snprintf(name, n, "F%d", vk - 0x70 + 1); return; }
+    if (vk >= 0x60 && vk <= 0x69) { snprintf(name, n, label ? "Keypad %d" : "KEYPAD_%d", vk - 0x60); return; }
+    for (size_t i = 0; i < sizeof(key_names) / sizeof(key_names[0]); i++)
+        if (key_names[i].vk == vk) { snprintf(name, n, "%s", label ? key_names[i].label : key_names[i].name); return; }
+    snprintf(name, n, label ? "Key 0x%02x" : "SPACE", vk);
+}
+
+static const char *const pad_labels[] = {
+    "A", "B", "X", "Y", "Left Bumper", "Right Bumper", "Left Trigger", "Right Trigger", "Left Stick Click",
+    "Right Stick Click", "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right", "Start", "Back",
+};
+static const char *const mouse_names[] = {"LEFT", "RIGHT", "MIDDLE", "BACK", "FORWARD"};
+static const char *const mouse_labels[] = {"Left Click", "Right Click", "Middle Click", "Mouse Back", "Mouse Forward"};
+
+void pw_sc_binding_label(PwSciBinding b, char *out, size_t size)
+{
+    char key[24];
+    switch (b.kind) {
+    case BIND_PAD: snprintf(out, size, "%s", b.code < 16 ? pad_labels[b.code] : "?"); break;
+    case BIND_KEY: key_name(b.code, key, sizeof(key), 1); snprintf(out, size, "Key %s", key); break;
+    case BIND_MOUSE: snprintf(out, size, "%s", b.code < 5 ? mouse_labels[b.code] : "?"); break;
+    case BIND_WHEEL: snprintf(out, size, "%s", b.code ? "Scroll Up" : "Scroll Down"); break;
+    case BIND_PRESET: snprintf(out, size, "Action Set %u", b.code); break;
+    case BIND_HOLD_LAYER: snprintf(out, size, "Hold Layer %u", b.code); break;
+    case BIND_ADD_LAYER: snprintf(out, size, "Add Layer %u", b.code); break;
+    case BIND_REMOVE_LAYER: snprintf(out, size, "Remove Layer %u", b.code); break;
+    case BIND_MODE_SHIFT: snprintf(out, size, "Mode Shift"); break;
+    default: snprintf(out, size, "None"); break;
+    }
+}
+
+const char *pw_sc_choice_category_label(int category)
+{
+    return category == PW_SCI_CHOICE_PAD ? "Gamepad" : category == PW_SCI_CHOICE_KEY ? "Keyboard" : "Mouse";
+}
+
+size_t pw_sc_binding_choices(int category, PwSciBinding *out, size_t max)
+{
+    size_t n = 0;
+#define PUT(k, c) do { if (n < max) out[n] = (PwSciBinding){(uint8_t)(k), (uint16_t)(c), 0}; n++; } while (0)
+    PUT(BIND_NONE, 0);
+    if (category == PW_SCI_CHOICE_PAD) {
+        for (int i = 0; i < 16; i++) PUT(BIND_PAD, i);
+    } else if (category == PW_SCI_CHOICE_KEY) {
+        static const uint8_t first[] = {0x1b, 0x0d, 0x20, 0x09, 0x08, 0xa0, 0xa2, 0xa4, 0x26, 0x28, 0x25, 0x27};
+        for (size_t i = 0; i < sizeof(first); i++) PUT(BIND_KEY, first[i]);
+        for (int c = 'A'; c <= 'Z'; c++) PUT(BIND_KEY, c);
+        for (int c = '0'; c <= '9'; c++) PUT(BIND_KEY, c);
+        for (int f = 0; f < 12; f++) PUT(BIND_KEY, 0x70 + f);
+        static const uint8_t rest[] = {0x21, 0x22, 0x24, 0x23, 0x2d, 0x2e, 0x14, 0xbe, 0xbc, 0xba, 0xde, 0xbf,
+                                       0xdc, 0xbd, 0xbb, 0xdb, 0xdd, 0xc0, 0xa1, 0xa3, 0xa5};
+        for (size_t i = 0; i < sizeof(rest); i++) PUT(BIND_KEY, rest[i]);
+    } else {
+        for (int m = 0; m < 5; m++) PUT(BIND_MOUSE, m);
+        PUT(BIND_WHEEL, 1);
+        PUT(BIND_WHEEL, 0);
+    }
+#undef PUT
+    return n < max ? n : max;
+}
+
+int pw_sc_group_setting(const PwScConfig *c, int group, const char *name)
+{
+    if (group < 0 || group >= c->groups) return 0;
+    const PwSciGroup *g = &c->group[group];
+    if (!strcmp(name, "sensitivity")) return g->sensitivity;
+    if (!strcmp(name, "output")) return g->output;
+    if (!strcmp(name, "requires_click")) return g->requires_click;
+    if (!strcmp(name, "invert_x")) return g->invert_x;
+    if (!strcmp(name, "invert_y")) return g->invert_y;
+    return 0;
+}
+
+void pw_sc_set_group_setting(PwScConfig *c, int group, const char *name, int v)
+{
+    if (group < 0 || group >= c->groups) return;
+    PwSciGroup *g = &c->group[group];
+    if (!strcmp(name, "sensitivity")) g->sensitivity = (uint16_t)(v < 10 ? 10 : v > 500 ? 500 : v);
+    else if (!strcmp(name, "output")) g->output = (uint8_t)v;
+    else if (!strcmp(name, "requires_click")) g->requires_click = (uint8_t)v;
+    else if (!strcmp(name, "invert_x")) g->invert_x = (uint8_t)!!v;
+    else if (!strcmp(name, "invert_y")) g->invert_y = (uint8_t)!!v;
+}
+
+typedef struct Writer { char *out; size_t size, at; int full; } Writer;
+static void w(Writer *wr, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void w(Writer *wr, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(wr->out + wr->at, wr->at < wr->size ? wr->size - wr->at : 0, fmt, ap);
+    va_end(ap);
+    if (n < 0 || wr->at + (size_t)n >= wr->size) wr->full = 1;
+    else wr->at += (size_t)n;
+}
+
+static void binding_text(const PwScConfig *c, PwSciBinding b, char *out, size_t n)
+{
+    char key[24];
+    static const char *const actions[] = {"CHANGE_PRESET", "hold_layer", "add_layer", "remove_layer"};
+    switch (b.kind) {
+    case BIND_PAD: snprintf(out, n, "xinput_button %s", pad_buttons[b.code].name); break;
+    case BIND_KEY: key_name(b.code, key, sizeof(key), 0); snprintf(out, n, "key_press %s", key); break;
+    case BIND_MOUSE: snprintf(out, n, "mouse_button %s", mouse_names[b.code < 5 ? b.code : 0]); break;
+    case BIND_WHEEL: snprintf(out, n, "mouse_wheel %s", b.code ? "SCROLL_UP" : "SCROLL_DOWN"); break;
+    case BIND_PRESET: case BIND_HOLD_LAYER: case BIND_ADD_LAYER: case BIND_REMOVE_LAYER:
+        snprintf(out, n, "controller_action %s %u 0 0", actions[b.kind - BIND_PRESET], b.code);
+        break;
+    case BIND_MODE_SHIFT: snprintf(out, n, "mode_shift %s %d", source_names[b.code], group_index(c, b.arg)); break;
+    default: out[0] = 0; break;
+    }
+}
+
+size_t pw_sc_config_write(const PwScConfig *c, char *out, size_t size)
+{
+    Writer wr = {out, size, 0, 0};
+    char text[64];
+    w(&wr, "\"controller_mappings\"\n{\n\t\"version\"\t\"3\"\n\t\"title\"\t\"%s\"\n"
+           "\t\"controller_type\"\t\"controller_neptune\"\n", c->title[0] ? c->title : "Steam Input (PS5)");
+    for (int g = 0; g < c->groups; g++) {
+        const PwSciGroup *group = &c->group[g];
+        w(&wr, "\t\"group\"\n\t{\n\t\t\"id\"\t\"%d\"\n\t\t\"mode\"\t\"%s\"\n\t\t\"inputs\"\n\t\t{\n", g,
+          group->mode < MODE_COUNT && group->mode ? mode_names[group->mode] : "none");
+        for (int i = 0; i < group->inputs; i++) {
+            const PwSciInput *in = &group->input[i];
+            w(&wr, "\t\t\t\"%s\"\n\t\t\t{\n\t\t\t\t\"activators\"\n\t\t\t\t{\n", input_names[in->id]);
+            for (int a = 0; a < in->activators; a++) {
+                const PwSciActivator *act = &in->activator[a];
+                w(&wr, "\t\t\t\t\t\"%s\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"bindings\"\n\t\t\t\t\t\t{\n",
+                  activator_names[act->type]);
+                for (int b = 0; b < act->count; b++) {
+                    binding_text(c, c->binding[act->first + b], text, sizeof(text));
+                    if (text[0]) w(&wr, "\t\t\t\t\t\t\t\"binding\"\t\"%s\"\n", text);
+                }
+                w(&wr, "\t\t\t\t\t\t}\n");
+                if (act->type == ACT_LONG)
+                    w(&wr, "\t\t\t\t\t\t\"settings\"\n\t\t\t\t\t\t{\n\t\t\t\t\t\t\t\"long_press_time\"\t\"%u\"\n"
+                           "\t\t\t\t\t\t}\n", act->long_ms);
+                w(&wr, "\t\t\t\t\t}\n");
+            }
+            w(&wr, "\t\t\t\t}\n\t\t\t}\n");
+        }
+        w(&wr, "\t\t}\n\t\t\"settings\"\n\t\t{\n");
+        if (group->sensitivity != 100) w(&wr, "\t\t\t\"sensitivity\"\t\"%u\"\n", group->sensitivity);
+        if (group->output != 0xff)
+            w(&wr, "\t\t\t\"%s\"\t\"%u\"\n", group->mode == MODE_TRIGGER ? "output_trigger" : "output_joystick",
+              group->output);
+        if (group->requires_click != 0xff) w(&wr, "\t\t\t\"requires_click\"\t\"%u\"\n", group->requires_click);
+        if (group->invert_x) w(&wr, "\t\t\t\"invert_x\"\t\"1\"\n");
+        if (group->invert_y) w(&wr, "\t\t\t\"invert_y\"\t\"1\"\n");
+        w(&wr, "\t\t}\n\t}\n");
+    }
+    for (int p = 0; p < c->presets; p++) {
+        const PwSciPreset *preset = &c->preset[p];
+        w(&wr, "\t\"preset\"\n\t{\n\t\t\"id\"\t\"%d\"\n\t\t\"name\"\t\"%s\"\n\t\t\"group_source_bindings\"\n\t\t{\n", p,
+          preset->name);
+        for (int s = 0; s < PW_SCI_SOURCES; s++) {
+            if (preset->group[s] >= 0) w(&wr, "\t\t\t\"%d\"\t\"%s active\"\n", preset->group[s], source_names[s]);
+            if (preset->shift[s] >= 0)
+                w(&wr, "\t\t\t\"%d\"\t\"%s active modeshift\"\n", preset->shift[s], source_names[s]);
+        }
+        w(&wr, "\t\t}\n\t}\n");
+    }
+    int any_layer = 0;
+    for (int p = 0; p < c->presets; p++) any_layer |= c->is_layer[p];
+    if (any_layer) {
+        w(&wr, "\t\"action_layers\"\n\t{\n");
+        for (int p = 0; p < c->presets; p++)
+            if (c->is_layer[p]) w(&wr, "\t\t\"%s\"\n\t\t{\n\t\t\t\"title\"\t\"%s\"\n\t\t}\n", c->preset[p].name,
+                                  c->preset[p].name);
+        w(&wr, "\t}\n");
+    }
+    w(&wr, "}\n");
+    return wr.full ? 0 : wr.at;
+}
+
+const char *pw_sc_config_keyboard_vdf(void)
+{
+    return
+        "\"controller_mappings\"\n{\n\"version\" \"3\"\n\"title\" \"Keyboard (WASD) and Mouse\"\n"
+        "\"group\" { \"id\" \"0\" \"mode\" \"four_buttons\" \"inputs\" {\n"
+        "  \"button_A\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press SPACE\" } } } }\n"
+        "  \"button_B\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press LEFT_CONTROL\" } } } }\n"
+        "  \"button_X\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press R\" } } } }\n"
+        "  \"button_Y\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press E\" } } } } } }\n"
+        "\"group\" { \"id\" \"1\" \"mode\" \"dpad\" \"inputs\" {\n"
+        "  \"dpad_north\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press W\" } } } }\n"
+        "  \"dpad_south\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press S\" } } } }\n"
+        "  \"dpad_west\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press A\" } } } }\n"
+        "  \"dpad_east\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press D\" } } } }\n"
+        "  \"click\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press LEFT_SHIFT\" } } } } } }\n"
+        "\"group\" { \"id\" \"2\" \"mode\" \"joystick_camera\" \"inputs\" {\n"
+        "  \"click\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"mouse_button MIDDLE\" } } } } } }\n"
+        "\"group\" { \"id\" \"3\" \"mode\" \"trigger\" \"inputs\" {\n"
+        "  \"click\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"mouse_button RIGHT\" } } } } }\n"
+        "  \"settings\" { \"output_trigger\" \"2\" } }\n"
+        "\"group\" { \"id\" \"4\" \"mode\" \"trigger\" \"inputs\" {\n"
+        "  \"click\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"mouse_button LEFT\" } } } } }\n"
+        "  \"settings\" { \"output_trigger\" \"2\" } }\n"
+        "\"group\" { \"id\" \"5\" \"mode\" \"switches\" \"inputs\" {\n"
+        "  \"button_escape\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press ESCAPE\" } } } }\n"
+        "  \"button_menu\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press TAB\" } } } }\n"
+        "  \"left_bumper\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press Q\" } } } }\n"
+        "  \"right_bumper\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press F\" } } } } } }\n"
+        "\"group\" { \"id\" \"6\" \"mode\" \"absolute_mouse\" \"inputs\" {\n"
+        "  \"click\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"mouse_button LEFT\" } } } } } }\n"
+        "\"group\" { \"id\" \"7\" \"mode\" \"dpad\" \"inputs\" {\n"
+        "  \"dpad_north\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press 1\" } } } }\n"
+        "  \"dpad_east\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press 2\" } } } }\n"
+        "  \"dpad_south\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press 3\" } } } }\n"
+        "  \"dpad_west\" { \"activators\" { \"Full_Press\" { \"bindings\" { \"binding\" \"key_press 4\" } } } } } }\n"
+        "\"preset\" { \"id\" \"0\" \"name\" \"Default\" \"group_source_bindings\" {\n"
+        "  \"0\" \"button_diamond active\" \"1\" \"joystick active\" \"2\" \"right_joystick active\"\n"
+        "  \"3\" \"left_trigger active\" \"4\" \"right_trigger active\" \"5\" \"switch active\"\n"
+        "  \"6\" \"right_trackpad active\" \"7\" \"dpad active\" } }\n"
+        "}\n";
 }

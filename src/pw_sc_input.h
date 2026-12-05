@@ -119,6 +119,11 @@ typedef struct PwScInput {
     uint8_t long_fired[PW_SCI_MAX_GROUPS][PW_SCI_INPUTS_PER_GROUP];
     int64_t pulse_until[PW_SCI_MAX_GROUPS][PW_SCI_INPUTS_PER_GROUP * PW_SCI_ACTIVATORS];
     int64_t layer_hold;                              /* bit per preset: held by hold_layer */
+    uint32_t soft_inputs[PW_SCI_MAX_GROUPS];         /* per group: inputs past their soft pull this tick */
+    uint32_t soft_previous[PW_SCI_MAX_GROUPS];
+    /* flick stick, per source: on while past the outer edge, the stick's angle, and the turn still to make */
+    uint8_t flick_on[PW_SCI_SOURCES];
+    float flick_angle[PW_SCI_SOURCES], flick_left[PW_SCI_SOURCES];
     int64_t now_us;
     float gyro_bias[3];
     uint32_t gyro_still_us;
@@ -134,4 +139,39 @@ size_t pw_sc_input_release(PwScInput *input, PwInputMapEvent *out, size_t max);
 /* Names, for the overlay and the writer. */
 const char *pw_sc_source_name(int source);
 int pw_sc_source_from_name(const char *name);
+
+/* ── editing, for the overlay (src/pw_sc_overlay.c) ── */
+enum { PW_SCI_MODE_NONE = 0, PW_SCI_MODES = 13 };
+const char *pw_sc_source_label(int source);       /* "Right Trackpad" */
+const char *pw_sc_mode_label(int mode);           /* "Mouse", "Joystick", ... */
+/* The modes that suit a source, in the order the overlay cycles them; returns how many. */
+int pw_sc_source_modes(int source, int *modes, int max);
+/* The inputs a mode has on a source (PW_SCI_IN ids), and each one's label. */
+int pw_sc_mode_inputs(int mode, int source, int *inputs, int max);
+const char *pw_sc_input_label(int input, int source);
+/* The group a source runs in a preset, or -1. */
+int pw_sc_source_group(const PwScConfig *config, int preset, int source);
+int pw_sc_group_mode(const PwScConfig *config, int group);
+/* Gives source a group of mode (a new one if it shares or has none), with the mode's usual bindings for a new one.
+ * PW_SCI_MODE_NONE unbinds it. Returns the group, or -1 when the tables are full. */
+int pw_sc_set_source_mode(PwScConfig *config, int preset, int source, int mode);
+/* The first Full_Press binding of an input, or kind 0. */
+PwSciBinding pw_sc_get_binding(const PwScConfig *config, int group, int input);
+/* Makes the input send binding alone on a full press (kind 0 sends nothing). 0, or -1 when the tables are full. */
+int pw_sc_set_binding(PwScConfig *config, int group, int input, PwSciBinding binding);
+/* What a binding sends, in a few words: "A", "Key Space", "Left click". */
+void pw_sc_binding_label(PwSciBinding binding, char *out, size_t size);
+/* The bindings the overlay offers: category 0 gamepad, 1 keyboard, 2 mouse. Returns how many (at most max). */
+enum { PW_SCI_CHOICE_PAD, PW_SCI_CHOICE_KEY, PW_SCI_CHOICE_MOUSE, PW_SCI_CHOICE_CATEGORIES };
+size_t pw_sc_binding_choices(int category, PwSciBinding *out, size_t max);
+const char *pw_sc_choice_category_label(int category);
+/* A group's numeric settings, by name: "sensitivity" (percent), "output" (0 left, 1 right, 255 automatic),
+ * "requires_click", "invert_x", "invert_y". */
+int pw_sc_group_setting(const PwScConfig *config, int group, const char *name);
+void pw_sc_set_group_setting(PwScConfig *config, int group, const char *name, int value);
+/* The configuration as VDF, which pw_sc_config_load reads back to the same layout. Returns the length written, or 0
+ * when it does not fit. */
+size_t pw_sc_config_write(const PwScConfig *config, char *out, size_t size);
+/* A built-in keyboard and mouse layout (WASD on the left stick, the mouse on the right). */
+const char *pw_sc_config_keyboard_vdf(void);
 #endif

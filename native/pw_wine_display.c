@@ -365,7 +365,7 @@ size_t pw_wine_post_inputs(PwWineBacklog *backlog, const PwWineInput *events, si
     return posted;
 }
 
-static void sc_state_of(const PwScFeedFrame *frame, PwScState *sc)
+void pw_wine_sc_state(const PwScFeedFrame *frame, PwScState *sc)
 {
     memset(sc, 0, sizeof(*sc));
     sc->controls = frame->controls;
@@ -401,7 +401,7 @@ size_t pw_wine_sc_input(PwScInput *state, const PwScConfig *config, const PwScFe
         if (tick_us > 50000u) tick_us = 50000u;
         last_t_ms = frames[f].t_ms;
         have_t = 1;
-        sc_state_of(&frames[f], &sc);
+        pw_wine_sc_state(&frames[f], &sc);
         size_t room = max - written < 256 ? max - written : 256;
         size_t n = pw_sc_input_tick(state, config, &sc, tick_us, &pad, events, room);
         written += map_events(events, n, out + written);
